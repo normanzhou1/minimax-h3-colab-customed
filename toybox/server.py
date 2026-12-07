@@ -172,6 +172,7 @@ N_VAE, N_AVAE, N_CLIP, N_LEN, N_SECONDS = "36", "37", "38", "250", "259"
 N_DECODE, N_ADECODE = "253", "254"
 PREVIEW_ONLY = ("401", "329", "364", "51", "252")  # ChunkFeedForward + preview override + VHS + sample inputs
 N_IMG_ENC, N_IMG_SAMPLER, N_IMG_SAVE = "ienc", "isamp", "isave"  # node ids of the 🖼 图片 graph
+N_ANIMA_SAMPLER, N_ANIMA_SAVE = "8", "10"  # node ids of the 🎨 Anima graph
 
 SYSTEM_REF = (
     "You enhance prompts for reference-conditioned video and audio generation (Ref2VA). "
@@ -445,7 +446,7 @@ class Monitor(threading.Thread):
                 if node is None:
                     st["done"] = True
             elif kind == "progress":
-                if data.get("node") in (N_SAMPLER, N_IMG_SAMPLER):
+                if data.get("node") in (N_SAMPLER, N_IMG_SAMPLER, N_ANIMA_SAMPLER):
                     st["max"] = data.get("max", 0)
                     if not st["steps"] or st["steps"][-1][1] != data.get("value"):
                         st["steps"].append((now, data.get("value")))
@@ -1774,14 +1775,35 @@ def validate_and_adapt_anima_workflow(cfg, wf):
                     break
 
 
+def _mock_anima_worker(job_id, w, h):
+    time.sleep(1.0)
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        for j in jobs:
+            if j["id"] == job_id and j["status"] == "running":
+                j["progress"] = {"stage": "draw", "percent": 55, "eta": 1, "live": True}
+        save_json(JOBS_PATH, jobs)
+    time.sleep(1.0)
+    fname = f"anima_mock_{job_id}.png"
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    (OUTPUTS / fname).write_bytes(_make_mock_png(min(512, w), min(512, h)))
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        for j in jobs:
+            if j["id"] == job_id:
+                j.update(status="done", finished=time.time(), mock_output=fname)
+                j.pop("progress", None)
+        save_json(JOBS_PATH, jobs)
+
+
 def generate_anima(cfg, req):
     prompt = (req.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("请先输入 Anima 生图提示词")
     if has_active_job():
-        raise BusyError("目前已有生成任务正在运行，为防止 L4 24GB 显存溢出，请等待当前任务完成后再试")
+        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
     if not GEN_LOCK.acquire(blocking=False):
-        raise BusyError("目前已有生成任务正在运行，为防止 L4 24GB 显存溢出，请等待当前任务完成后再试")
+        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
 
     try:
         ensure_model_vram(cfg, "anima")
@@ -1804,29 +1826,21 @@ def generate_anima(cfg, req):
         lora_strength = float(req.get("lora_strength") if req.get("lora_strength") not in (None, "") else 0.8)
 
         if MOCK_MODE:
-            time.sleep(2.0)
             job_id = uuid.uuid4().hex[:12]
-            fname = f"anima_mock_{job_id}.png"
-            OUTPUTS.mkdir(parents=True, exist_ok=True)
-            (OUTPUTS / fname).write_bytes(_make_mock_png(min(512, w), min(512, h)))
             job = {
-                "id": job_id, "created": time.time(), "status": "done", "mode": "image",
+                "id": job_id, "created": time.time(), "status": "running", "mode": "image",
                 "task": "Anima", "prompt": prompt, "final_prompt": prompt, "negative_prompt": neg,
                 "seed": seed, "width": w, "height": h, "steps": steps, "cfg": cfg_val,
                 "lora_name": lora_name, "lora_strength": lora_strength,
-                "engine": "anima", "mock_output": fname,
+                "engine": "anima",
+                "progress": {"stage": "draw", "percent": 15, "eta": 2, "live": True},
             }
             with lock:
                 jobs = load_json(JOBS_PATH, [])
                 jobs.insert(0, job)
                 save_json(JOBS_PATH, jobs)
-            return {
-                "ok": True,
-                "job": job,
-                "image_url": f"outputs/{fname}",
-                "download_url": f"outputs/{fname}?download=1",
-                "vram": get_vram_stats(cfg),
-            }
+            threading.Thread(target=_mock_anima_worker, args=(job_id, w, h), daemon=True).start()
+            return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
 
         anima_cfg = cfg["anima"]
         wf_path = Path(anima_cfg["workflow_path"])
@@ -1857,57 +1871,29 @@ def generate_anima(cfg, req):
             wf["4"]["inputs"]["strength_clip"] = lora_strength
 
         prompt_id = queue_prompt(cfg, wf)
-        entry = wait_prompt(cfg, prompt_id, timeout=600)
-        if is_t4_compat(cfg):
-            try:
-                comfy(cfg, "/free", {"unload_models": False, "free_memory": True}, timeout=15)
-            except Exception:
-                pass
-        err = execution_error(entry)
-        if err:
-            raise RuntimeError(err)
-
-        img_info = None
-        for f in entry.get("outputs", {}).get("10", {}).get("images", []) or []:
-            if f.get("type", "output") == "output":
-                img_info = f
-                break
-        if not img_info:
-            raise RuntimeError("Anima 生成完成但未找到输出图片")
-
         job = {
-            "id": prompt_id, "created": time.time(), "status": "done", "mode": "image",
+            "id": prompt_id, "created": time.time(), "status": "queued", "mode": "image",
             "task": "Anima", "prompt": prompt, "final_prompt": prompt, "negative_prompt": neg,
             "seed": seed, "width": w, "height": h, "steps": steps, "cfg": cfg_val,
             "lora_name": lora_name, "lora_strength": lora_strength,
-            "engine": "anima", "image": img_info,
+            "engine": "anima",
         }
         with lock:
             jobs = load_json(JOBS_PATH, [])
             jobs.insert(0, job)
             save_json(JOBS_PATH, jobs)
-
-        q = urllib.parse.urlencode({
-            "filename": img_info["filename"],
-            "subfolder": img_info.get("subfolder", ""),
-            "type": img_info.get("type", "output"),
-        })
-        return {
-            "ok": True,
-            "job": job,
-            "image": img_info,
-            "image_url": f"api/view?{q}",
-            "download_url": f"api/view?{q}&download=1",
-            "vram": get_vram_stats(cfg),
-        }
+        return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
     finally:
         GEN_LOCK.release()
 
 
 def saved_image(entry):
-    for f in entry.get("outputs", {}).get(N_IMG_SAVE, {}).get("images", []) or []:
-        if f.get("type", "output") == "output":
-            return f
+    outputs = entry.get("outputs", {})
+    ordered = [outputs[k] for k in (N_IMG_SAVE, N_ANIMA_SAVE) if k in outputs] + list(outputs.values())
+    for node_out in ordered:
+        for f in node_out.get("images", []) or []:
+            if isinstance(f, dict) and f.get("type", "output") == "output":
+                return f
     return None
 
 
@@ -2004,10 +1990,19 @@ def _refresh_jobs(cfg):
                 if entry["status"].get("status_str") == "error":
                     job.update(status="error", error=execution_error(entry))
                     continue
-                miswired = check_image_wiring(entry, [{"comfy_name": n} for n in job.get("refs", [])])
-                job.update(image=saved_image(entry), finished=time.time(), status="done")
+                img_out = saved_image(entry)
+                if not img_out:
+                    job.update(status="error", error="生图完成但未找到输出图片")
+                    continue
+                miswired = check_image_wiring(entry, [{"comfy_name": n} for n in job.get("refs", [])]) if job.get("refs") else None
+                job.update(image=img_out, finished=time.time(), status="done")
                 if miswired:
                     job.update(status="error", error=miswired)
+                if job.get("engine") == "anima" and is_t4_compat(cfg):
+                    try:
+                        comfy(cfg, "/free", {"unload_models": False, "free_memory": True}, timeout=15)
+                    except Exception:
+                        pass
                 continue
             if entry:
                 st = MONITOR.snapshot(job["id"])

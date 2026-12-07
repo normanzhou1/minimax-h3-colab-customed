@@ -538,6 +538,21 @@ async function loadJobs() {
     state.seenStatus[j.id] = j.status;
   }
   state.jobs = jobs;
+  if (lastAnimaJob) {
+    const cur = jobs.find(j => j.id === lastAnimaJob.id);
+    if (cur && cur.status === "done" && (cur.image || cur.mock_output)) {
+      const src = cur.mock_output ? `outputs/${cur.mock_output}` : viewUrl(cur.image);
+      $("#animaPreviewImg").src = src;
+      $("#btnAnimaDownload").href = downloadUrl(src);
+      $("#animaResult").hidden = false;
+      lastAnimaJob = cur;
+      loadVram();
+    } else if (cur && cur.status === "error") {
+      toast(cur.error || "Anima 生图失败", true);
+      lastAnimaJob = null;
+      loadVram();
+    }
+  }
   renderJobs();
   schedulePoll(jobs.some(j => ["queued", "running", "joining"].includes(j.status)));
 }
@@ -927,12 +942,14 @@ async function generateAnima() {
     };
     const r = await api("api/anima", body);
     lastAnimaJob = r.job;
-    $("#animaPreviewImg").src = r.image_url;
-    $("#btnAnimaDownload").href = r.download_url || downloadUrl(r.image_url);
-    $("#animaResult").hidden = false;
+    if (r.image_url) {
+      $("#animaPreviewImg").src = r.image_url;
+      $("#btnAnimaDownload").href = r.download_url || downloadUrl(r.image_url);
+      $("#animaResult").hidden = false;
+    }
     await loadJobs();
     await loadVram();
-    toast("Anima 生图完成 🎨");
+    toast(r.job?.status === "done" ? "Anima 生图完成 🎨" : "Anima 任务已提交，右侧可查看实时进度 🎨");
   } catch (e) {
     toast(e.message, true);
   } finally {

@@ -55,8 +55,19 @@
 本地无需 GPU、无需 ComfyUI（也不强依赖 `av` / `PIL`）即可验证前端交互、显存保护状态机、直接下载与 DeepSeek Agent 接口：
 
 ```powershell
+# L4 完整模式 Mock
 py toybox/server.py --mock --port 8190
+
+# Colab T4 兼容模式 Mock（15GB 显存，仅启用 Anima 生图，禁用 H3 与 Agent）
+py toybox/server.py --mock --t4-compat --port 8190
 ```
+
+## Colab T4 兼容模式说明（免费版 T4 15GB）
+
+- 在 [H3_Toybox.ipynb](H3_Toybox.ipynb) 第 ① 格中，`T4_COMPAT_MODE` 默认为 `"auto"`：检测到 T4（`compute capability < 8.0`、显存 `< 20 GiB` 或驱动 `< 580`）时会自动启用 T4 兼容模式（也可手动选 `"on"` 强制启用）。
+- **环境与依赖**：保留 Colab 预装的 CUDA 12 PyTorch，不升级 CUDA 13，也不安装 H3 专用节点；磁盘门槛降至 15 GiB。
+- **模型下载**：第 ② 格自动跳过约 50 GB 的 MiniMax H3 视频模型与 P-H3-Image，仅下载约 4.5 GB 的 Anima 生图模型。
+- **显存优化与保护**：第 ③ 格以 `--lowvram --fp16-unet` 启动 ComfyUI；后端自动限制 Anima 单次分辨率上限（`<= 1280` 且总像素不超过 `1280×1024`），并在每次生图后自动清理 CUDA 碎片缓存；前端顶部显示 `⚡ T4 仅 Anima` 徽章并禁用 H3 视频/图片/Agent 标签页与对应 API（返回 `HTTP 403`）。
 
 浏览器访问 `http://127.0.0.1:8190` 即可测试：
 - `GET /api/loras` 返回模拟 LoRA 列表；

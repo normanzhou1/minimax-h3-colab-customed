@@ -15,8 +15,8 @@
 
 ## 需要准备
 
-- **Google AI Pro 订阅**（Colab Pro 的计算单元）。L4 约每小时 1.5 个计算单元。
-- 运行时选择 **L4 GPU**。A100 也能跑但较耗点数；**T4 跑不动**（int8 模型需要 compute capability 8.0 以上）。
+- **L4 GPU（完整模式）**：推荐 Google AI Pro / Colab Pro，L4 约每小时 1.5 个计算单元。A100 也能跑但较耗点数。
+- **T4 GPU（免费版 Colab 兼容模式）**：在 Cell ① 选择 `T4_COMPAT_MODE = "auto"`（默认）或 `"on"` 即可自动适配 **T4 15GB**：跳过约 50 GB 的 MiniMax H3 视频模型与 CUDA 13 升级，以 `--lowvram --fp16-unet` 启动 ComfyUI，**仅启用 Anima 生图**（禁用 H3 生视频、P-H3-Image 与短片 Agent）。
 - （建议）**Hugging Face 只读令牌**：可在笔记本第 ② 格的 **`HF_TOKEN_INPUT`** 输入框直接粘贴，或在 Colab 左侧栏「🔑 密钥」新增 `HF_TOKEN` 并开启「笔记本访问权限」。不填也能下载，只是高峰期可能被限速。
 
 ## L4 实测参考时间

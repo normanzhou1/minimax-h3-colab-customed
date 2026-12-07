@@ -47,7 +47,14 @@ except ImportError:
     ImageOps = None
 
 MOCK_MODE = "--mock" in sys.argv
+T4_COMPAT_MODE = ("--t4-compat" in sys.argv) or (
+    os.environ.get("H3_T4_COMPAT", "").strip().lower() in ("1", "true", "yes", "on")
+)
 COMFY_DIR = Path(os.environ.get("COMFY_DIR", "")) if os.environ.get("COMFY_DIR") else None
+
+
+def is_t4_compat(cfg=None):
+    return bool(T4_COMPAT_MODE or (cfg or {}).get("t4_compat"))
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -154,6 +161,7 @@ DEFAULT_CONFIG = {
         "spec_t2i": str(ROOT / "guides" / "qwen_image_2.1_t2i_spec.txt"),
         "spec_edit": str(ROOT / "guides" / "qwen_image_2.1_edit_spec.txt"),
     },
+    "t4_compat": False,
 }
 # long side of a generated picture, per size button
 IMAGE_SIZES = {"1K": 1024, "1.3K": 1344, "1.6K": 1664, "2K": 2048, "2.7K": 2720}  # P-H3 is best at 2K+
@@ -1325,11 +1333,21 @@ class BusyError(Exception):
     """Raised when a GPU generation task is already running (returns HTTP 429)."""
 
 
+class ForbiddenError(Exception):
+    """Raised when an endpoint is disabled under T4 compatibility mode (returns HTTP 403)."""
+
+
+def require_full_mode(cfg):
+    if is_t4_compat(cfg):
+        raise ForbiddenError("当前为 Colab T4 兼容模式，已禁用 MiniMax H3 生视频、P-H3-Image 与短片 Agent，仅支持 Anima 生图")
+
+
 GEN_LOCK = threading.Lock()
 VRAM_STATE_LOCK = threading.Lock()
 ACTIVE_MODEL = None  # None | "h3" | "anima" | "ph3"
 MOCK_VRAM = {"gpu": "NVIDIA L4 (Mock)", "total_gb": 24.0, "used_gb": 1.2}
 _MOCK_USAGE_BY_MODEL = {"anima": 9.6, "h3": 18.4, "ph3": 14.2}
+_MOCK_USAGE_T4 = {"anima": 7.4}
 _OBJECT_INFO_CACHE = None
 
 
@@ -1365,12 +1383,14 @@ def is_generation_busy():
 
 
 def ensure_model_vram(cfg, target_model):
-    """Unload previous model via ComfyUI /free if switching models to protect L4 24GB VRAM."""
+    """Unload previous model via ComfyUI /free if switching models to protect GPU VRAM."""
     global ACTIVE_MODEL
+    t4 = is_t4_compat(cfg)
+    idle_gb = 0.8 if t4 else 1.2
     with VRAM_STATE_LOCK:
         if ACTIVE_MODEL is not None and ACTIVE_MODEL != target_model:
             if MOCK_MODE:
-                MOCK_VRAM["used_gb"] = 1.2
+                MOCK_VRAM["used_gb"] = idle_gb
             else:
                 try:
                     comfy(cfg, "/free", {"unload_models": True, "free_memory": True}, timeout=30)
@@ -1379,29 +1399,34 @@ def ensure_model_vram(cfg, target_model):
                     print(f"[vram] Warning: /free failed before switching {ACTIVE_MODEL} -> {target_model}: {e}")
         ACTIVE_MODEL = target_model
         if MOCK_MODE:
-            MOCK_VRAM["used_gb"] = _MOCK_USAGE_BY_MODEL.get(target_model, 1.2)
+            usage_map = _MOCK_USAGE_T4 if t4 else _MOCK_USAGE_BY_MODEL
+            MOCK_VRAM["used_gb"] = usage_map.get(target_model, idle_gb)
 
 
 def get_vram_stats(cfg):
     busy = is_generation_busy()
+    t4 = is_t4_compat(cfg)
     if MOCK_MODE:
+        total = 15.0 if t4 else round(float(MOCK_VRAM["total_gb"]), 2)
         used = round(float(MOCK_VRAM["used_gb"]), 2)
-        total = round(float(MOCK_VRAM["total_gb"]), 2)
+        if t4 and ACTIVE_MODEL is None and used == 1.2:
+            used = 0.8
         pct = round(min(100.0, (used / total) * 100.0), 1) if total > 0 else 0.0
         return {
-            "gpu": MOCK_VRAM["gpu"],
+            "gpu": "NVIDIA Tesla T4 (Mock)" if t4 else MOCK_VRAM["gpu"],
             "used_gb": used,
             "total_gb": total,
             "percent": pct,
             "active_model": ACTIVE_MODEL,
             "busy": busy,
+            "t4_compat": t4,
             "mock": True,
         }
     stats = comfy(cfg, "/system_stats", timeout=10)
     devices = stats.get("devices") or []
     if not devices:
         return {"gpu": "Unknown GPU", "used_gb": 0.0, "total_gb": 0.0, "percent": 0.0,
-                "active_model": ACTIVE_MODEL, "busy": busy, "mock": False}
+                "active_model": ACTIVE_MODEL, "busy": busy, "t4_compat": t4, "mock": False}
     dev = devices[0]
     total_b = float(dev.get("vram_total") or 0)
     free_b = float(dev.get("vram_free") or 0)
@@ -1417,6 +1442,7 @@ def get_vram_stats(cfg):
         "percent": pct,
         "active_model": ACTIVE_MODEL,
         "busy": busy,
+        "t4_compat": t4,
         "mock": False,
     }
 
@@ -1430,7 +1456,7 @@ def clear_vram(cfg):
     try:
         with VRAM_STATE_LOCK:
             if MOCK_MODE:
-                MOCK_VRAM["used_gb"] = 1.2
+                MOCK_VRAM["used_gb"] = 0.8 if is_t4_compat(cfg) else 1.2
             else:
                 comfy(cfg, "/free", {"unload_models": True, "free_memory": True}, timeout=30)
             ACTIVE_MODEL = None
@@ -1761,6 +1787,14 @@ def generate_anima(cfg, req):
         ensure_model_vram(cfg, "anima")
         w = max(256, min(2048, int(req.get("width") or 1024)))
         h = max(256, min(2048, int(req.get("height") or 1024)))
+        if is_t4_compat(cfg):
+            # Clamp oversized resolutions on 15GB T4 to avoid OOM
+            w = min(1280, w)
+            h = min(1280, h)
+            if w * h > 1280 * 1024:
+                scale = (1280 * 1024 / (w * h)) ** 0.5
+                w = max(256, (int(w * scale) // 64) * 64)
+                h = max(256, (int(h * scale) // 64) * 64)
         steps = max(1, min(100, int(req.get("steps") or 30)))
         cfg_val = float(req.get("cfg") if req.get("cfg") not in (None, "") else 4.5)
         raw_seed = req.get("seed")
@@ -1824,6 +1858,11 @@ def generate_anima(cfg, req):
 
         prompt_id = queue_prompt(cfg, wf)
         entry = wait_prompt(cfg, prompt_id, timeout=600)
+        if is_t4_compat(cfg):
+            try:
+                comfy(cfg, "/free", {"unload_models": False, "free_memory": True}, timeout=15)
+            except Exception:
+                pass
         err = execution_error(entry)
         if err:
             raise RuntimeError(err)
@@ -2432,7 +2471,7 @@ class Handler(BaseHTTPRequestHandler):
                          for k, v in wf.items() if v["class_type"] == "LoraLoaderModelOnly"]
                 stats = load_json(STATS_PATH, DEFAULT_STATS)
                 return self.send_json({"config": public_config(cfg), "skills": load_skills(cfg), "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
-                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE})
+                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE, "t4_compat": is_t4_compat(cfg)})
             if url.path == "/api/models":
                 if MOCK_MODE:
                     return self.send_json([])
@@ -2482,6 +2521,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/rewriter/test":
                 return self.send_json(test_rewriter(cfg, self.body_json()))
             if url.path == "/api/rewrite":
+                require_full_mode(cfg)
                 b = self.body_json()
                 if b.get("mode") == "image":
                     t0 = time.time()
@@ -2490,6 +2530,7 @@ class Handler(BaseHTTPRequestHandler):
                                            "seconds_used": round(time.time() - t0, 1)})
                 return self.send_json(rewrite(cfg, b))
             if url.path == "/api/generate":
+                require_full_mode(cfg)
                 b = self.body_json()
                 return self.send_json(generate_image(cfg, b) if b.get("mode") == "image" else generate(cfg, b))
             if url.path == "/api/anima":
@@ -2499,8 +2540,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/agent/test":
                 return self.send_json(test_agent(cfg, self.body_json()))
             if url.path == "/api/agent/start":
+                require_full_mode(cfg)
                 return self.send_json(agent_start(cfg, self.body_json()))
             if url.path == "/api/agent/revise":
+                require_full_mode(cfg)
                 return self.send_json(agent_revise(cfg, self.body_json()))
             if url.path == "/api/agent/stop":
                 AGENT_CANCEL.add(self.body_json()["id"])
@@ -2517,6 +2560,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
         except BusyError as e:
             self.send_json({"error": str(e)}, 429)
+        except ForbiddenError as e:
+            self.send_json({"error": str(e)}, 403)
         except subprocess.CalledProcessError as e:
             self.send_json({"error": "ffmpeg 失败：" + (e.stderr or b"").decode("utf-8", "replace")[-800:]}, 400)
         except (ValueError, RuntimeError, KeyError) as e:
@@ -2535,9 +2580,11 @@ def safe_child(base, rel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="H3 Toybox server")
     parser.add_argument("--mock", action="store_true", help="Run without ComfyUI/GPU using mock responses")
+    parser.add_argument("--t4-compat", action="store_true", help="Run in Colab T4 compatibility mode (Anima-only, H3 disabled)")
     parser.add_argument("--port", type=int, default=PORT, help="HTTP port (default from H3TOYBOX_PORT or 8190)")
     cli_args = parser.parse_args()
     MOCK_MODE = bool(cli_args.mock)
+    T4_COMPAT_MODE = T4_COMPAT_MODE or bool(cli_args.t4_compat)
     PORT = int(cli_args.port)
 
     LIBRARY.mkdir(parents=True, exist_ok=True)
@@ -2551,6 +2598,6 @@ if __name__ == "__main__":
     # would then keep answering. Refuse instead, so a double start fails loudly.
     ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    mode_tag = " [MOCK MODE]" if MOCK_MODE else ""
+    mode_tag = (" [MOCK MODE]" if MOCK_MODE else "") + (" [T4 COMPAT]" if T4_COMPAT_MODE else "")
     print(f"H3 Toybox running at http://127.0.0.1:{PORT}{mode_tag}  (data: {DATA})")
     httpd.serve_forever()

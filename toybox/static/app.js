@@ -239,6 +239,9 @@ function renderSlots() {
 
 // ------------------------------------------------------------ modes
 function setTop(top) {
+  if (state.config?.t4_compat && top !== "anima") {
+    return toast("T4 兼容模式下仅支持 Anima 生图", true);
+  }
   state.top = top;
   for (const b of $("#topTabs").children) b.classList.toggle("active", b.dataset.top === top);
   setMode(top === "video" ? state.videoMode : top);
@@ -557,7 +560,7 @@ function renderJobs() {
         <button class="pill small" data-act="reuse">加载设置</button>
         <button class="pill small" data-act="copy">复制提示词</button>
         ${j.status === "done" && jobDownloadUrl(j) ? `<a class="pill small" href="${jobDownloadUrl(j)}" download>⬇ 下载</a>` : ""}
-        ${j.status === "done" && j.mode === "image" ? `<button class="pill small blue" data-act="tovideo" title="把这张图当首帧，直接生成视频">🎬 变成视频</button>` : ""}
+        ${j.status === "done" && j.mode === "image" && !state.config?.t4_compat ? `<button class="pill small blue" data-act="tovideo" title="把这张图当首帧，直接生成视频">🎬 变成视频</button>` : ""}
         ${j.status === "done" ? `<button class="pill small mint" data-act="tolib">＋加入素材库</button>` : ""}
         <button class="pill small" data-act="del">移除</button>
       </div></div></div>`;
@@ -689,6 +692,22 @@ async function loadConfig() {
   $("#imgSizeSeg").innerHTML = (state.config.image_sizes || []).map(v => `<button data-v="${v}">${v}</button>`).join("");
   syncSegs();
   checkRewriter();
+  applyT4Compat();
+}
+
+function applyT4Compat() {
+  const t4 = !!state.config?.t4_compat;
+  $("#t4Badge").hidden = !t4;
+  for (const name of ["image", "video", "agent"]) {
+    const btn = document.querySelector(`#topTabs [data-top="${name}"]`);
+    if (btn) {
+      btn.disabled = t4;
+      btn.title = t4 ? "T4 兼容模式下已禁用，仅支持 Anima 生图" : "";
+    }
+  }
+  const toH3 = $("#btnAnimaToH3");
+  if (toH3) toH3.hidden = t4;
+  if (t4 && state.top !== "anima") setTop("anima");
 }
 
 // The rewriter is optional (Colab can skip its 7 GB download): without it, the switch turns off.
@@ -847,7 +866,7 @@ async function checkComfy() {
 async function loadVram() {
   try {
     const v = await api("api/vram");
-    $("#vramGpu").textContent = v.mock ? "L4 (Mock)" : (v.gpu || "GPU").replace(/NVIDIA\s*/i, "").slice(0, 14);
+    $("#vramGpu").textContent = v.mock ? (v.t4_compat ? "T4 (Mock)" : "L4 (Mock)") : (v.gpu || "GPU").replace(/NVIDIA\s*/i, "").slice(0, 14);
     const pct = Math.max(0, Math.min(100, Number(v.percent) || 0));
     const bar = $("#vramBar");
     bar.style.width = pct + "%";

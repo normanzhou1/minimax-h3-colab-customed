@@ -1,0 +1,73 @@
+# H3 Toybox 二次开发说明（Anima 生图 + Drive LoRA + L4 显存保护 + DeepSeek Agent）
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/normanzhou1/minimax-h3-colab-customed/blob/main/H3_Toybox.ipynb)
+
+本分支基于 `dseditor/minimax-h3-colab` 仓库，仅针对 **Toybox** 模块进行二次开发，适配 **Google Colab Pro (NVIDIA L4 24GB)** 与本地 `--mock` 调试环境。
+
+---
+
+## 新增功能总览
+
+1. **Anima 文生图 (`🎨 Anima 生图`)**
+   - 独立下载脚本：[scripts/setup_anima.py](scripts/setup_anima.py)，受 `ENABLE_ANIMA=1` 控制，支持断点续传、已存在文件跳过与云端硬盘缓存同步。
+   - ComfyUI API 工作流：[workflows/anima_api.json](workflows/anima_api.json)，并在后端首次提交前自动通过 `GET /object_info` 校验节点与字段兼容性。
+   - 支持直接预览、**⬇ 直接下载**，以及 **🎬 发送到 H3 图生视频**（自动加入素材库并切入首帧图生视频）。
+
+2. **Google Drive 自定义 LoRA 挂载**
+   - 独立挂载脚本：[scripts/mount_loras.py](scripts/mount_loras.py)，自动将 `/content/drive/MyDrive/H3_LoRAs` 软链接到 `ComfyUI/models/loras/custom_drive/`（**不会覆盖** H3 原生内置 LoRA）。
+   - 前端提供 LoRA 下拉选择与权重滑块（`0.0 ~ 2.0`，默认 `0.8`）；选择 `None` 或权重为 `0` 时后端自动绕过 LoRA 节点。
+
+3. **L4 24GB 三层显存保护**
+   - **跨模型自动卸载**：在 H3 / P-H3-Image / Anima 间切换时，自动向 ComfyUI 发送 `POST /free` 卸载前序模型并释放显存。
+   - **全局并发互斥锁**：同一时间只允许一个生成任务执行，并发请求直接返回 `HTTP 429` 提示，防止排队撑爆 24GB 显存。
+   - **实时监控与手动释放**：顶部状态栏每 5 秒轮询 `GET /api/vram` 展示显存占用进度条，并提供 **🧹 清理显存** 按钮。
+
+4. **成品浏览器直接下载**
+   - 所有图片（Anima / P-H3-Image）与视频（完整版 / 片段 / 短片 Agent 成片）卡片均提供 **⬇ 下载** 按钮，后端通过 `?download=1` 附加 `Content-Disposition: attachment` 响应头，直接触发浏览器下载。
+
+5. **短片 Agent 适配 OpenAI 兼容格式（支持 DeepSeek）**
+   - `⚙ 设置` 新增 **🤖 短片 Agent（OpenAI 兼容 / DeepSeek）** 独立配置与连通性测试，API 密钥保存在隔离的 `secrets.json`。
+   - 针对 DeepSeek 纯文本模型默认关闭图片传输，并自动剔除推理模型（如 `deepseek-reasoner`）的 `<think>` 标签。
+
+---
+
+## Colab 启动步骤
+
+1. 点击上方 **Open In Colab** 打开 [H3_Toybox.ipynb](H3_Toybox.ipynb)，运行环境选择 **L4 GPU**。
+2. **第 ① 格**：自动校验 GPU（L4 / A100）与 CUDA 13 驱动，并从本 Fork 仓库克隆代码、安装 ComfyUI 与节点。
+3. **第 ② 格**：
+   - 如未在 Colab 左侧「🔑 密钥」配置 `HF_TOKEN`，可直接将 Hugging Face Token 填入 **`HF_TOKEN_INPUT`** 输入框；
+   - 保持 **`ENABLE_ANIMA = True`**，自动下载 Anima 底模（`anima-base-v1.0.safetensors`）、文本编码器（`qwen_3_06b_base.safetensors`）与 VAE（`qwen_image_vae.safetensors`）。
+4. **第 ③ 格**：
+   - 授权挂载 Google Drive，自定义 LoRA 请放入 **`我的云端硬盘/H3_LoRAs/`**（支持 `.safetensors` 文件）；
+   - 点击输出的链接打开 H3 Toybox 网页。
+5. **配置 DeepSeek 短片 Agent（可选）**：
+   - 点击右上角 `⚙ 设置` → `🤖 短片 Agent（OpenAI 兼容 / DeepSeek）`：
+     - 端点网址：`https://api.deepseek.com/v1`
+     - API 密钥：填入你的 DeepSeek Key
+     - 模型名称：`deepseek-chat`（或 `deepseek-reasoner`）
+     - **发送参考图片**保持关闭 → 点击 `🔍 验证 Agent 连接` → 保存。
+
+---
+
+## 本地无 GPU 调试（`--mock` 模式）
+
+本地无需 GPU、无需 ComfyUI（也不强依赖 `av` / `PIL`）即可验证前端交互、显存保护状态机、直接下载与 DeepSeek Agent 接口：
+
+```powershell
+py toybox/server.py --mock --port 8190
+```
+
+浏览器访问 `http://127.0.0.1:8190` 即可测试：
+- `GET /api/loras` 返回模拟 LoRA 列表；
+- `GET /api/vram` 与 `POST /api/vram/clear` 模拟 L4 显存变化；
+- `POST /api/anima` 延迟 2 秒返回本地占位 PNG，并验证并发 `429` 互斥锁与 `?download=1` 直接下载。
+
+---
+
+## 首次 Colab 实机排查要点
+
+- **Anima 工作流节点报错**：若 ComfyUI 版本更新导致节点或字段变化，后端会直接返回 `Anima 工作流与当前 ComfyUI 版本不兼容` 及缺失的节点/字段名，可对照 ComfyUI 节点信息微调 [workflows/anima_api.json](workflows/anima_api.json)。
+- **看不到 Drive LoRA**：确认第 ③ 格输出中有 `[mount_loras] Symlinked .../custom_drive -> /content/drive/MyDrive/H3_LoRAs`，并在 Anima 面板点击 LoRA 旁的 `↻` 刷新按钮。
+- **切换模型显存紧张**：如手动在 ComfyUI 后台跑过任务，可先点击顶部 **🧹 清理显存** 再切换模型。
+- **磁盘空间不足**：同时开启 H3 全套模型 + Anima 时建议确认 Colab 临时盘剩余空间充足（必要时取消勾选第 ② 格中不需要的本地 9B 改写模型或 P-H3-Image）。

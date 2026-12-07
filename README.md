@@ -1,135 +1,87 @@
-# MiniMax H3 × ComfyUI on Google Colab
+# MiniMax H3 × ComfyUI on Google Colab（Toybox 定制版）
 
-在 Google Colab 上用 L4 GPU 跑 **MiniMax H3**（影音一起生成的影片模型），不用自己的顯卡。
-只要有 **Google AI Pro** 訂閱（附 Colab 運算單元）就能上手。
+在 Google Colab 上使用 L4 GPU 运行 **MiniMax H3**（音画同步生成的视频模型）与 **Anima**（二次元文生图模型），无需本地显卡。
+只要有 **Google AI Pro** 订阅（附带 Colab 计算单元）即可上手。
 
-| 筆記本 | 用途 | 開啟 |
+| 笔记本 | 用途 | 一键打开 |
 |---|---|---|
-| **H3_Basic_ComfyUI** | 基礎學習：裝好 ComfyUI＋H3 模型組，**不帶工作流**，自己拉節點 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Basic_ComfyUI.ipynb) |
-| **H3_Digital_Human** | 數字人：一張人物照＋一段提示詞 → 會說話的影片；也可以交給桌面版 AI 用 skill 生成 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Digital_Human.ipynb) |
-| **H3_Toybox** 🧸 | 可愛的網頁前端：參考生成／頭尾格／純文字／延伸影片＋提示詞改寫與剩餘時間；🖼 **選用的圖片分頁**（P-H3-Image 掛在同一顆 H3 上：文生圖、最多 8 張圖編輯，多約 10 GB）；🤖 短片 Agent（Gemini）。只開網頁，不用碰 ComfyUI 介面（約 50 GB 模型，加生圖約 60 GB） | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dseditor/minimax-h3-colab/blob/main/H3_Toybox.ipynb) |
+| **H3_Toybox** 🧸 *(主力推荐)* | 网页前端工作台：参考生成／首尾帧／纯文字／延伸视频＋提示词改写与剩余时间；🎨 **Anima 生图**（支持 Google Drive 自定义 LoRA）；🖼 **P-H3-Image**；🤖 **短片 Agent**（支持 DeepSeek / OpenAI 兼容端点）；🛡 **L4 24GB 三层显存保护**与浏览器直接下载。只开网页，不用碰 ComfyUI 界面 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/normanzhou1/minimax-h3-colab-customed/blob/main/H3_Toybox.ipynb) |
+| **H3_Basic_ComfyUI** | 基础学习（原版）：装好 ComfyUI＋H3 模型组，**不带工作流**，自己拉节点 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/normanzhou1/minimax-h3-colab-customed/blob/main/H3_Basic_ComfyUI.ipynb) |
+| **H3_Digital_Human** | 数字人（原版）：一张人物照＋一段提示词 → 会说话的视频 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/normanzhou1/minimax-h3-colab-customed/blob/main/H3_Digital_Human.ipynb) |
 
-> 一律從上面的按鈕開啟：筆記本改版只要更新這個 repo，按鈕永遠開到最新版，不必再傳新的分享網址。
+> 一律从上面的按钮打开：仓库更新后，按钮永远打开最新版，不必再保存新的分享链接。更多二次开发功能与本地 `--mock` 调试说明请见 [README_CUSTOM.md](README_CUSTOM.md)。
 
 ---
 
-## 需要準備
+## 需要准备
 
-- **Google AI Pro 訂閱**（Colab Pro 的運算單元）。L4 約每小時 1.5 個運算單元。
-- 執行階段選 **L4 GPU**。A100 也能跑但很耗點數；**T4 跑不動**（int8 模型需要 compute capability 8.0 以上）。
-- （建議）**Hugging Face 唯讀權杖**：左側欄「🔑 密鑰」新增 `HF_TOKEN`，並開啟「筆記本存取權」。沒有也能下載，只是人多時可能被限速。
+- **Google AI Pro 订阅**（Colab Pro 的计算单元）。L4 约每小时 1.5 个计算单元。
+- 运行时选择 **L4 GPU**。A100 也能跑但较耗点数；**T4 跑不动**（int8 模型需要 compute capability 8.0 以上）。
+- （建议）**Hugging Face 只读令牌**：可在笔记本第 ② 格的 **`HF_TOKEN_INPUT`** 输入框直接粘贴，或在 Colab 左侧栏「🔑 密钥」新增 `HF_TOKEN` 并开启「笔记本访问权限」。不填也能下载，只是高峰期可能被限速。
 
-## L4 實測時間
+## L4 实测参考时间
 
-| 步驟 | 時間 |
+| 步骤 | 时间 |
 |---|---|
-| ① 檢查環境＋安裝 ComfyUI | 約 45 秒 |
-| ② 啟動 ComfyUI | 約 30 秒 |
-| ④ 下載模型（約 37 GB） | 約 1 分鐘 |
-| 生成 10 秒影片（0.4 百萬像素） | 約 4 分鐘 |
+| ① 检查环境＋安装 ComfyUI | 约 45 秒 |
+| ② 下载模型（H3 约 50 GB，含 Anima 额外约 4–5 GB） | 约 1–3 分钟 |
+| ③ 启动 ComfyUI＋H3 Toybox | 约 30 秒 |
+| 生成 10 秒视频（0.4 百万像素） | 约 4 分钟 |
 
 ---
 
-## 操作步驟
+## 操作步骤（H3 Toybox）
 
-### 1. 開啟筆記本
+### 1. 打开笔记本
 
-點上方表格的 **Open in Colab**。也可以在 Colab 首頁按「開啟筆記本 → GitHub」，搜尋 `dseditor/minimax-h3-colab`。
+点击上方表格的 **Open in Colab**。也可以在 Colab 首页点击「打开笔记本 → GitHub」，搜索 `normanzhou1/minimax-h3-colab-customed`。
 
-![Colab 首頁](docs/images/01_colab_home.png)
-![從 GitHub 開啟](docs/images/02_open_from_github.png)
+![Colab 首页](docs/images/01_colab_home.png)
+![从 GitHub 打开](docs/images/02_open_from_github.png)
 
-開啟後先到「執行階段 → 變更執行階段類型」選 **L4 GPU**。
+打开后先到「代码执行程序 → 更改运行时类型」选择 **L4 GPU**。
 
-### 2. 由上往下執行 ①②③
+### 2. 由上往下执行 ①②③
 
-- **①** 先檢查 GPU 與驅動，不符合就直接停下、不會安裝任何東西；通過才安裝 ComfyUI（CUDA 13 版 PyTorch、節點管理器、[ListHelper](https://github.com/dseditor/ComfyUI-ListHelper) 節點組）。
-- **②** 在背景啟動 ComfyUI。
-- **③** 用 Colab 內建代理開啟介面：下方出現的連結顯示成 `localhost` 也沒關係，**直接點它**。
+- **① 检查环境＋安装**：先检查 GPU 与驱动（不符直接停下），通过后从本 Fork 仓库克隆代码并安装 ComfyUI（CUDA 13 版 PyTorch 与 H3 节点组）。
+- **② 下载模型**：支持手动输入 `HF_TOKEN_INPUT`、开关控制 **`ENABLE_ANIMA`**（默认开启）、可选 **`INCLUDE_REWRITER`** 与 **`INSTALL_IMAGE`**。`USE_DRIVE_CACHE` 默认不勾，直接从 Hugging Face 下载最快。
+- **③ 启动＋打开网页**：自动挂载 Google Drive（保存作品到 `我的云端硬盘/H3Toybox`，并将 `我的云端硬盘/H3_LoRAs` 挂载至自定义 LoRA 目录），后台启动 ComfyUI 与 H3 Toybox，并用 Colab 内置代理打开网页。下方链接显示成 `localhost` 也无需担心，**直接点击即可**。
 
-![① ② ③ 執行結果](docs/images/03_cells_1_to_3.png)
+![① ② ③ 执行结果](docs/images/03_cells_1_to_3.png)
 
-> ③ 需要瀏覽器登入**跟 Colab 同一個 Google 帳號**。帳號不同、或要把介面交給 AI 操作時，改用 **③-b**（cloudflare 網址）。
-> ⚠️ ③-b 的網址沒有密碼，拿到的人都能用你的 GPU，不要貼到公開的地方。
-
-### 3. ④ 下載模型
-
-ComfyUI 確認正常之後才下載，避免裝壞了還白抓 37 GB。
-
-![下載模型](docs/images/04_download_models.png)
-
-`USE_DRIVE_CACHE` 預設不勾：直接從 Hugging Face 下載最快。只有撞到 HF 流量上限時才勾選，改從「我的雲端硬碟/H3_models」複製（第一次會順便存一份）。
-
-![從雲端硬碟複製](docs/images/05_drive_cache.png)
-
-### 4a. 基礎版：開始玩 ComfyUI
-
-到這裡就裝好了。在介面裡拉節點、或把自己的工作流 JSON 拖進畫面。節點管理器已開啟，可以自由安裝自訂節點。
-
-### 4b. 數字人版：⑤ 上傳照片 → ⑥ 貼提示詞 → ⑦ 生成
-
-數字人筆記本的 ② 會把工作流放進 ComfyUI 左側的工作流清單，想看節點可以直接點開。
-
-![工作流清單](docs/images/06_comfyui_workflow.png)
-
-- **⑤** 上傳一張人物照。
-- **⑥** 執行後下方出現大輸入框，把整段提示詞直接貼進去（不用管引號、換行），並設定秒數（5～15）、解析度、seed。重跑這格不會洗掉已貼的內容。
-- **⑦** 生成，完成後在筆記本裡播放並自動下載。
-
-![提示詞輸入框](docs/images/07_prompt_box.png)
-
-提示詞要照 MiniMax 官方的 Ref2VA 格式寫（英文本文、台詞保留原文）。可以請 AI 用官方 [`h3-prompt-writing`](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/.claude/skills/h3-prompt-writing) skill 產生。
+> ③ 需要浏览器登录**与 Colab 相同的 Google 账号**。账号不同时，改用 **③-b**（cloudflare 链接）。
+> ⚠️ ③-b 的链接没有密码，拿到的人都能使用你的 GPU，请勿发到公开场合。
 
 ---
 
-## 交給桌面版 AI：`h3-colab-digital-human` skill
+## H3 Toybox 网页功能亮点
 
-`skills/h3-colab-digital-human/` 讓能執行本機 PowerShell（或 Python）的桌面版 AI（Claude Desktop、ChatGPT Desktop 等）直接幫你生成：
+详细使用与排查说明请阅读 [README_CUSTOM.md](README_CUSTOM.md) 与 [toybox/README.md](toybox/README.md)：
 
-1. 你在 Colab 跑 **①、②、③-b、④**（兩本筆記本都可以），把 ③-b 的網址交給 AI。
-2. 給 AI 一張人物照的路徑和一句中文需求（說什麼、什麼語氣、幾秒）。
-3. AI 看照片寫提示詞 → 透過 ComfyUI API 上傳、生成、下載影片到你的電腦。
-
-安裝：把 `skills/h3-colab-digital-human` 整個資料夾放進 AI 的 skills 目錄。官方提示詞指南不隨本 repo 散布，skill 會引導 AI 從 MiniMax 官方 repo 下載（見 `references/H3_NOTICE.md`）。
-
-## H3 Toybox：網頁前端版
-
-`H3_Toybox.ipynb` 跑 ①②③ 三格就好：ComfyUI 只在背景當引擎，用 Colab 內建代理直接開 H3 Toybox 網頁（程式在 `toybox/`，說明在 [`toybox/README.md`](toybox/README.md)）。
-
-- 下載約 50 GB：上面四個基礎模型＋[dseditor/minimax-h3-studio-assets](https://huggingface.co/dseditor/minimax-h3-studio-assets) 的 LoRA、語意橋、潛空間放大器與 9B 提示詞改寫模型（各檔來源見該頁）。不勾 `INCLUDE_REWRITER` 可省 7 GB，網頁的改寫開關會自動關掉。
-- 節點組：T8 audio（語意橋）、SelfLift（兩段採樣）、H3 Motion Context（延伸影片）。
-- 官方提示詞指南不隨本 repo 散布，② 會從 MiniMax 官方 repo 下載到 `toybox/guides/`。
-- 本機版在 Windows 用 ComfyUI 內嵌 Python 直接跑 `toybox/server.py`；`config.json` 指定 ComfyUI 網址與 input 資料夾。
+- **🎨 Anima 生图**：内置 Anima Base v1 工作流与节点自检，支持加载 Google Drive 自定义 LoRA，生图后可直接浏览器下载或一键「发送到 H3 图生视频」。
+- **🛡 L4 24GB 显存保护**：顶部状态栏实时显示显存占用与「清理显存」按钮；跨模型切换自动 `/free` 卸载；同一时间只允许一个推理任务，防止并发 OOM。
+- **🤖 短片 Agent（DeepSeek / OpenAI 兼容）**：在网页右上角 `⚙ 设置` 填写 `https://api.deepseek.com/v1`、`deepseek-chat` 与 API 密钥即可自动规划多段短片。
+- **⬇ 浏览器直接下载**：所有图片、视频及短片 Agent 成片均提供直接下载按钮。
 
 ---
 
-## 模型
+## 模型说明
 
-| 檔案 | 來源 | 大小 |
+| 文件 | 来源 | 大小 |
 |---|---|---|
 | `Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8` | [OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM](https://huggingface.co/OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM) | 18.9 GB |
 | `qwen3vl_32b_minimax_h3_nvfp4_awq` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | 14.6 GB |
 | `minimax_h3_video_vae_int8_convrot` | Comfy-Org/MiniMax-H3 | 2.6 GB |
 | `minimax_h3_audio_vae_fp32` | Comfy-Org/MiniMax-H3 | 0.6 GB |
+| `anima-base-v1.0` + `qwen_3_06b_base` + `qwen_image_vae` | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) | 约 4.5 GB |
 
-主模型是 int8 融合模型，加速已融合，6 步出片，不需要另外掛 LoRA。各模型授權依照其來源。
+H3 主模型是 int8 融合模型，加速已融合，6 步出片。各模型授权依照其来源仓库。
 
-## 踩過的坑（筆記本裡已處理）
+## 常见踩坑（笔记本已内置处理）
 
-| 症狀 | 原因 | 處理 |
+| 症状 | 原因 | 处理 |
 |---|---|---|
-| cloudflare 網址開介面顯示「存取遭拒」403 | 瀏覽器 Origin 與轉進來的 Host 對不上 | 啟動加 `--enable-cors-header` |
-| cloudflare 網址卡在載入畫面 | 通道輸出接 PIPE 沒人讀，塞滿就停 | 輸出改寫進檔案 |
-| Colab 代理下點開工作流清單出現 404 | 代理把網址裡的 `%2F` 解開，路徑變兩段 | 預裝一個補路由的小節點（`tools/userdata_slash_fix.py`） |
-| 驅動版本太舊 | int8 ConvRot 需要 CUDA 13（驅動 580 以上） | ① 先檢查，不符就停下 |
-
-## 給維護者
-
-三本筆記本由 `tools/build_notebooks.py` 產生，**不要直接改 ipynb**：
-
-```bash
-python tools/build_notebooks.py
-```
-
-- `workflows/H3_digital_human.json`：ComfyUI 介面格式工作流
-- `workflows/H3_digital_human_api.json`：API 格式（⑦ 與 skill 用）
+| cloudflare 链接打开显示「访问被拒绝」403 | 浏览器 Origin 与转发进来的 Host 对不上 | 启动加 `--enable-cors-header` |
+| cloudflare 链接卡在加载画面 | 通道输出接 PIPE 没人读，塞满就阻塞 | 输出改写进日志文件 |
+| 驱动版本太旧 | int8 ConvRot 需要 CUDA 13（驱动 580 以上） | ① 先检查，不符直接停下 |
+| H3 与 Anima 切换爆显存 | 前序模型常驻显存未卸载 | 后端自动 `/free` 卸载 + 全局并发互斥锁 |

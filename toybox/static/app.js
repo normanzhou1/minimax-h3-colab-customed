@@ -38,6 +38,7 @@ const state = {
   aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
   subTabs: { main: "basic", anima: "basic" }, libCollapsed: false,
   galSelected: new Set(), galCols: 2, activeAnimaBatch: null, agentCustomConfirmed: false,
+  rewriteConfirmed: false,
   config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
 };
 
@@ -433,7 +434,9 @@ const signature = () => { const b = requestBody(); return JSON.stringify([b.mode
 
 function markStale() {
   if ($("#rewriteBox").hidden) return;
-  $("#rewriteStale").hidden = state.rewriteSig === signature();
+  const same = state.rewriteSig === signature();
+  $("#rewriteStale").hidden = same;
+  if (!same) state.rewriteConfirmed = false;
 }
 
 function setBusy(busy, label) {
@@ -485,9 +488,12 @@ async function doRewrite() {
     $("#rewriteText").value = r.prompt;
     $("#rewriteMeta").textContent = `· ${TASK_NAME[r.task] || r.task} · ${r.seconds_used} 秒`;
     $("#rewriteBox").hidden = false;
+    $("#rewriteBox").open = true;
     state.rewriteSig = sig;
+    state.rewriteConfirmed = false;
     if (state.config) state.config.rewrite_seconds = r.seconds_used;
     markStale();
+    toast("✨ 改写完成！请检查或编辑下方提示词，确认后点击「✅ 确认改写并开始生成」");
     return r.prompt;
   } finally {
     rewriteTimer(false);
@@ -500,11 +506,23 @@ async function doGenerate() {
   try {
     const body = validate();
     if ($("#useRewrite").checked) {
-      body.final_prompt = state.rewriteSig === signature() && $("#rewriteText").value.trim()
-        ? $("#rewriteText").value : await doRewrite();
+      const hasFresh = state.rewriteSig === signature() && $("#rewriteText").value.trim();
+      if (!hasFresh) {
+        await doRewrite();
+        return;
+      }
+      if (!state.rewriteConfirmed) {
+        $("#rewriteBox").hidden = false;
+        $("#rewriteBox").open = true;
+        $("#rewriteBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        toast("请先检查下方改写后的提示词，点击「✅ 确认改写并开始生成」");
+        return;
+      }
+      body.final_prompt = $("#rewriteText").value;
     }
     setBusy(true, "送出中…");
     await api("api/generate", body);
+    state.rewriteConfirmed = false;
     toast("丢进玩具箱了！🎁");
     await loadJobs();
   } catch (e) {
@@ -515,7 +533,7 @@ async function doGenerate() {
 }
 
 // ------------------------------------------------------------ jobs
-const STATUS = { queued: "排队中", running: "生成中", joining: "接回原片", done: "完成", error: "失败" };
+const STATUS = { queued: "排队中", running: "生成中", joining: "接回原片", done: "完成", error: "失败", cancelled: "已中断" };
 const STAGE = {
   queued: "排队等 ComfyUI 有空…", prepare: "准备素材、加载模型", draw: "一笔一笔画出来", low: "先画出低分辨率的动作与构图",
   high: "长出高分辨率的細节", decode: "解码画面与声音、存档", join: "把新片段接回原片",
@@ -560,6 +578,9 @@ function jobMedia(j) {
   if (j.status === "error") {
     return `<div class="stage err"><img src="static/img/oops.png" alt=""><div class="slabel">哎呀，这次没做出来</div></div>`;
   }
+  if (j.status === "cancelled") {
+    return `<div class="stage err"><img src="static/img/oops.png" alt=""><div class="slabel">任务已手动中断</div></div>`;
+  }
   const p = j.progress || { stage: "queued", percent: 0 };
   const color = p.stage === "high" ? "blue" : p.stage === "decode" || p.stage === "join" ? "green" : "";
   return `<div class="stage run"><img src="static/img/mascot.png" alt="">
@@ -601,6 +622,8 @@ async function loadJobs() {
   const activeJobs = jobs.filter(j => ["queued", "running", "joining"].includes(j.status));
   const qb = $("#queueBadge");
   if (qb) qb.textContent = `队列 ${activeJobs.length}`;
+  const ib = $("#btnInterrupt");
+  if (ib) ib.hidden = !(activeJobs.length > 0 || state.activeAnimaBatch?.status === "running");
   schedulePoll(activeJobs.length > 0 || state.activeAnimaBatch?.status === "running");
 }
 
@@ -624,6 +647,7 @@ function renderJobs() {
         ${j.status === "done" && jobDownloadUrl(j) ? `<a class="pill small" href="${jobDownloadUrl(j)}" download>⬇ 下载</a>` : ""}
         ${j.status === "done" && j.mode === "image" && !state.config?.t4_compat ? `<button class="pill small blue" data-act="tovideo" title="把这张图当首帧，直接生成视频">🎬 变成视频</button>` : ""}
         ${j.status === "done" ? `<button class="pill small mint" data-act="tolib">＋加入素材库</button>` : ""}
+        ${["queued", "running", "joining"].includes(j.status) ? `<button class="pill small danger" data-act="cancel">⏹ 中断</button>` : ""}
         <button class="pill small" data-act="del">移除</button>
       </div></div></div>`;
   });
@@ -740,7 +764,7 @@ async function loadLongRuns() {
 }
 
 // ------------------------------------------------------------ 🤖 短片 Agent
-const RUN_STATUS = { queued: "排队中", planning: "规划中", generating: "生成中", done: "完成", error: "失败" };
+const RUN_STATUS = { queued: "排队中", planning: "规划中", awaiting_confirm: "待确认规划", generating: "生成中", done: "完成", error: "失败", cancelled: "已中断" };
 const SEG_STATUS = { waiting: "等待", rewriting: "改写提示词", generating: "生成中", done: "完成" };
 
 async function startAgent() {
@@ -780,7 +804,11 @@ function runCard(r) {
     ${r.error ? `<div class="error">${esc(r.error)}</div>` : ""}
     ${fin ? `<video controls preload="metadata" src="${fin}"></video><div class="actions" style="margin:6px 0"><a class="pill small" href="${downloadUrl(fin)}" download>⬇ 下载成片</a></div>` : ""}
     ${segs}
-    ${r.status === "planning" || r.status === "generating" ? `<div class="revise"><button class="pill small" data-ract="stop">停止</button></div>` :
+    ${r.status === "awaiting_confirm" ? `<div class="actions" style="margin:8px 0">
+      <button class="pill blue" data-ract="confirm">✅ 确认规划并开始生成</button>
+      <button class="pill small danger" data-ract="stop">⏹ 取消</button>
+    </div>` : ""}
+    ${r.status === "planning" || r.status === "generating" ? `<div class="revise"><button class="pill small danger" data-ract="stop">⏹ 停止任务</button></div>` :
       r.plan ? `<div class="revise"><input placeholder="想改什么？例：第二段改成下雨，她撑着伞" maxlength="200"><button class="pill small blue" data-ract="revise">✏️ 修改</button></div>` : ""}
     <div class="rlog">${(r.log || []).slice(-4).map(l => esc(l[1])).join("<br>")}</div></div>`;
 }
@@ -1019,6 +1047,8 @@ async function loadVram() {
     $("#vramText").textContent = `${v.used_gb}/${v.total_gb} GB${tag}`;
     const qb = $("#queueBadge");
     if (qb && v.queue_count != null) qb.textContent = `队列 ${v.queue_count}`;
+    const ib = $("#btnInterrupt");
+    if (ib) ib.hidden = !(v.busy || (v.queue_count || 0) > 0);
     const tierEl = $("#gpuTierBadge");
     if (tierEl && v.gpu_tier) tierEl.textContent = String(v.gpu_tier).toUpperCase() + (v.precision ? ` · ${v.precision}` : "");
   } catch (e) {
@@ -1306,6 +1336,16 @@ function bind() {
   $("#btnVerifyAgent").addEventListener("click", verifyAgent);
   $("#btnClearVram").addEventListener("click", clearVram);
   $("#btnRefreshLoras").addEventListener("click", loadLoras);
+  $("#btnInterrupt")?.addEventListener("click", async () => {
+    const btn = $("#btnInterrupt");
+    btn.disabled = true;
+    try {
+      await api("api/interrupt", {});
+      toast("已中断当前任务 ⏹");
+      await Promise.all([loadJobs(), loadVram(), pollAnimaBatch(), loadLongRuns(), loadRuns()]);
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; }
+  });
   $("#animaLoraStrength").addEventListener("input", e => ($("#animaLoraVal").textContent = (+e.target.value).toFixed(2)));
   $("#animaPresets").addEventListener("click", e => {
     const b = e.target.closest("[data-w]");
@@ -1520,6 +1560,8 @@ function bind() {
   $("#seconds").addEventListener("input", e => { $("#secondsVal").textContent = e.target.value; markStale(); });
   $("#skill").addEventListener("change", markStale);
   $("#btnRewrite").addEventListener("click", () => doRewrite().catch(e => toast(e.message, true)));
+  $("#btnRewriteAgain")?.addEventListener("click", () => doRewrite().catch(e => toast(e.message, true)));
+  $("#btnConfirmRewriteGen")?.addEventListener("click", () => { state.rewriteConfirmed = true; doGenerate(); });
   $("#btnGenerate").addEventListener("click", doGenerate);
   $("#btnAgent").addEventListener("click", () => startAgent().catch(e => toast(e.message, true)));
   $("#agentCustomSysToggle")?.addEventListener("change", e => {
@@ -1557,7 +1599,11 @@ function bind() {
       api("api/agent/revise", { id: run, message: input.value.trim() }).then(() => { input.value = ""; toast("收到，重新规划中…"); loadRuns(); })
         .catch(err => toast(err.message, true));
     }
-    if (act === "stop") api("api/agent/stop", { id: run }).then(() => toast("会在这一段做完后停下")).catch(err => toast(err.message, true));
+    if (act === "confirm") {
+      api("api/agent/confirm", { id: run }).then(() => { toast("已确认规划，开始逐段生成 🎬"); loadRuns(); })
+        .catch(err => toast(err.message, true));
+    }
+    if (act === "stop") api("api/agent/stop", { id: run }).then(() => { toast("已发送中断指令 ⏹"); loadRuns(); loadJobs(); }).catch(err => toast(err.message, true));
   });
 
   $("#jobList").addEventListener("click", async e => {
@@ -1577,6 +1623,7 @@ function bind() {
         toast("已加入素材库，可以拿来延伸或当参考 🧵");
       }
       if (act === "tovideo") await imageToVideo(job);
+      if (act === "cancel") { await api("api/jobs/cancel", { id: job.id }); toast("任务已中断 ⏹"); await Promise.all([loadJobs(), loadVram()]); }
       if (act === "del") { await api("api/jobs/delete", { id: job.id }); loadJobs(); }
     } catch (err) { toast(err.message, true); }
   });

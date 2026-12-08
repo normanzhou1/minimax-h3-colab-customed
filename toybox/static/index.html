@@ -26,6 +26,7 @@
       <button id="btnClearVram" class="pill small" title="释放 ComfyUI 模型显存">🧹 清理显存</button>
     </div>
     <span id="queueBadge" class="pill status-chip" title="当前排队或运行中的任务数">队列 0</span>
+    <button id="btnInterrupt" type="button" class="pill small danger" hidden title="立即中断当前排队或运行中的任务">⏹ 中断当前任务</button>
     <span id="comfyStatus" class="pill status">连接中…</span>
     <button id="btnToggleLib" class="pill small" title="展开/收起左侧素材库">📁 素材库</button>
   </div>
@@ -385,6 +386,13 @@
         <span class="open-hint">点开查看・修改</span>
       </summary>
       <textarea id="rewriteText" spellcheck="false"></textarea>
+      <div id="rewriteConfirmBar" class="rewrite-row" style="padding:10px 12px;border-top:1px solid var(--border);background:var(--surface-2);">
+        <span class="hint">请检查或修改改写后的提示词，确认无误后再开始生成</span>
+        <div class="actions">
+          <button id="btnRewriteAgain" type="button" class="pill small">🔄 重新改写</button>
+          <button id="btnConfirmRewriteGen" type="button" class="pill blue">✅ 确认改写并开始生成</button>
+        </div>
+      </div>
     </details>
   </section>
 

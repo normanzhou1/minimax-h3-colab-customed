@@ -1454,6 +1454,25 @@ LONG_VIDEO_LOCK = threading.Lock()
 LONG_VIDEO_CANCEL = set()
 
 
+MOCK_CANCEL = set()
+
+
+def _comfy_interrupt_and_dequeue(cfg, prompt_ids=None):
+    """Best-effort ComfyUI /queue delete + /interrupt to abort active/queued jobs."""
+    if MOCK_MODE:
+        return
+    ids = [str(p) for p in (prompt_ids or []) if p]
+    if ids:
+        try:
+            comfy(cfg, "/queue", {"delete": ids}, timeout=10)
+        except Exception:
+            pass
+    try:
+        comfy(cfg, "/interrupt", {}, timeout=10)
+    except Exception:
+        pass
+
+
 def active_job_count():
     with lock:
         jobs = load_json(JOBS_PATH, [])
@@ -1465,6 +1484,10 @@ def active_job_count():
     with LONG_VIDEO_LOCK:
         lvs = load_json(LONG_VIDEOS_PATH, [])
     if any(r.get("status") == "running" for r in lvs):
+        count = max(1, count)
+    with AGENT_LOCK:
+        runs = load_json(AGENT_PATH, [])
+    if any(r.get("status") in ("queued", "planning", "generating") for r in runs):
         count = max(1, count)
     return count
 
@@ -1892,14 +1915,25 @@ def validate_and_adapt_anima_workflow(cfg, wf):
 
 
 def _mock_anima_worker(job_id, w, h):
-    time.sleep(1.0)
+    for _ in range(5):
+        if job_id in MOCK_CANCEL:
+            MOCK_CANCEL.discard(job_id)
+            return
+        time.sleep(0.2)
     with lock:
         jobs = load_json(JOBS_PATH, [])
         for j in jobs:
             if j["id"] == job_id and j["status"] == "running":
                 j["progress"] = {"stage": "draw", "percent": 55, "eta": 1, "live": True}
         save_json(JOBS_PATH, jobs)
-    time.sleep(1.0)
+    for _ in range(5):
+        if job_id in MOCK_CANCEL:
+            MOCK_CANCEL.discard(job_id)
+            return
+        time.sleep(0.2)
+    if job_id in MOCK_CANCEL:
+        MOCK_CANCEL.discard(job_id)
+        return
     fname = f"anima_mock_{job_id}.png"
     OUTPUTS.mkdir(parents=True, exist_ok=True)
     (OUTPUTS / fname).write_bytes(_make_mock_png(min(512, w), min(512, h)))
@@ -1907,6 +1941,9 @@ def _mock_anima_worker(job_id, w, h):
         jobs = load_json(JOBS_PATH, [])
         for j in jobs:
             if j["id"] == job_id:
+                if j.get("status") == "cancelled" or job_id in MOCK_CANCEL:
+                    MOCK_CANCEL.discard(job_id)
+                    return
                 j.update(status="done", finished=time.time(), mock_output=fname)
                 j.pop("progress", None)
         save_json(JOBS_PATH, jobs)
@@ -2096,9 +2133,11 @@ def _anima_batch_worker(cfg, batch_id, items):
                 else:
                     cur = next((j for j in refresh_jobs(cfg) if j["id"] == job["id"]), None)
                     time.sleep(0.8)
-                if cur is None or cur["status"] in ("done", "error"):
+                if cur is None or cur["status"] in ("done", "error", "cancelled"):
                     if cur and cur["status"] == "done":
                         completed += 1
+                    elif cur and cur["status"] == "cancelled":
+                        cancelled = True
                     else:
                         failed += 1
                     _update_batch(batch_id, completed=completed, failed=failed, job_ids=list(job_ids))
@@ -2180,13 +2219,98 @@ def start_anima_batch(cfg, req):
     return {"ok": True, "batch": batch}
 
 
-def cancel_anima_batch(batch_id):
+def cancel_job(cfg, job_id):
+    if not job_id:
+        raise ValueError("缺少 job id")
+    MOCK_CANCEL.add(job_id)
+    batch_id = None
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        found = None
+        for j in jobs:
+            if j["id"] == job_id:
+                found = j
+                batch_id = j.get("batch_id")
+                if j.get("status") in ("queued", "running", "joining"):
+                    j["status"] = "cancelled"
+                    j["error"] = "已手动中断"
+                    j["finished"] = time.time()
+                    j.pop("progress", None)
+                break
+        if found is None:
+            raise ValueError("找不到该任务")
+        save_json(JOBS_PATH, jobs)
+    if batch_id:
+        ANIMA_BATCH_CANCEL.add(batch_id)
+        _update_batch(batch_id, cancel_requested=True)
+    _comfy_interrupt_and_dequeue(cfg, [job_id])
+    return {"ok": True, "id": job_id, "vram": get_vram_stats(cfg)}
+
+
+def interrupt_all(cfg):
+    active_ids = []
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        for j in jobs:
+            if j.get("status") in ("queued", "running", "joining"):
+                active_ids.append(j["id"])
+                MOCK_CANCEL.add(j["id"])
+                j["status"] = "cancelled"
+                j["error"] = "已手动中断"
+                j["finished"] = time.time()
+                j.pop("progress", None)
+        save_json(JOBS_PATH, jobs)
+    with ANIMA_BATCH_LOCK:
+        batches = load_json(ANIMA_BATCH_PATH, [])
+        for b in batches:
+            if b.get("status") == "running":
+                ANIMA_BATCH_CANCEL.add(b["id"])
+                b["status"] = "cancelled"
+                b["cancel_requested"] = True
+                b["finished"] = time.time()
+        save_json(ANIMA_BATCH_PATH, batches)
+    with LONG_VIDEO_LOCK:
+        lvs = load_json(LONG_VIDEOS_PATH, [])
+        for r in lvs:
+            if r.get("status") == "running":
+                LONG_VIDEO_CANCEL.add(r["id"])
+                r["status"] = "cancelled"
+                r["cancel_requested"] = True
+                r["finished"] = time.time()
+        save_json(LONG_VIDEOS_PATH, lvs)
+    with AGENT_LOCK:
+        runs = load_json(AGENT_PATH, [])
+        for r in runs:
+            if r.get("status") in ("queued", "planning", "generating"):
+                AGENT_CANCEL.add(r["id"])
+                r["status"] = "cancelled"
+                r["error"] = "已手动中断"
+        save_json(AGENT_PATH, runs)
+    _comfy_interrupt_and_dequeue(cfg, active_ids)
+    return {"ok": True, "cancelled_jobs": active_ids, "vram": get_vram_stats(cfg)}
+
+
+def cancel_anima_batch(batch_id, cfg=None):
     if not batch_id:
         raise ValueError("缺少 batch id")
     ANIMA_BATCH_CANCEL.add(batch_id)
     b = _update_batch(batch_id, cancel_requested=True)
     if b is None:
         raise ValueError("找不到批量任务")
+    active_ids = []
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        for j in jobs:
+            if j.get("batch_id") == batch_id and j.get("status") in ("queued", "running"):
+                active_ids.append(j["id"])
+                MOCK_CANCEL.add(j["id"])
+                j["status"] = "cancelled"
+                j["error"] = "已手动中断"
+                j["finished"] = time.time()
+                j.pop("progress", None)
+        save_json(JOBS_PATH, jobs)
+    if cfg and active_ids:
+        _comfy_interrupt_and_dequeue(cfg, active_ids)
     return {"ok": True, "batch": b}
 
 
@@ -2444,10 +2568,17 @@ def _long_video_worker(cfg, run_id, req, seg_specs):
                 "seed": None,
             }
             job = generate(cfg, seg_req)
+            _lv_update(run_id, active_job_id=job["id"])
             while True:
+                if run_id in LONG_VIDEO_CANCEL:
+                    cancelled = True
+                    break
                 cur = next((j for j in refresh_jobs(cfg) if j["id"] == job["id"]), None)
                 if cur is None:
                     raise RuntimeError("长视频片段任务丢失")
+                if cur["status"] == "cancelled":
+                    cancelled = True
+                    break
                 if cur["status"] == "error":
                     raise RuntimeError(cur.get("error") or "片段生成失败")
                 if cur["status"] == "done":
@@ -2553,13 +2684,19 @@ def start_long_video(cfg, req):
     return {"ok": True, "run": run, "segments": seg_specs}
 
 
-def cancel_long_video(run_id):
+def cancel_long_video(run_id, cfg=None):
     if not run_id:
         raise ValueError("缺少 run id")
     LONG_VIDEO_CANCEL.add(run_id)
     r = _lv_update(run_id, cancel_requested=True)
     if r is None:
         raise ValueError("找不到长视频任务")
+    ajid = r.get("active_job_id")
+    if cfg and ajid:
+        try:
+            cancel_job(cfg, ajid)
+        except Exception:
+            _comfy_interrupt_and_dequeue(cfg, [ajid])
     return {"ok": True, "run": r}
 
 
@@ -2622,7 +2759,7 @@ def _refresh_jobs(cfg):
             return jobs
         running = {item[1] for item in q.get("queue_running", [])}
         for job in pending:
-            if job["status"] == "joining":
+            if job["status"] in ("joining", "cancelled"):
                 continue
             entry = history_entry(cfg, job["id"])
             if entry and job.get("mode") == "image":
@@ -2959,10 +3096,12 @@ def segment_prompt(plan, k):
 def wait_job(cfg, job_id, run_id):
     while True:
         if run_id in AGENT_CANCEL:
-            raise RuntimeError("已停止")
+            raise InterruptedError("已手动中断")
         job = next((j for j in refresh_jobs(cfg) if j["id"] == job_id), None)
         if job is None:
             raise RuntimeError("工作不见了（被移除了？）")
+        if job["status"] == "cancelled":
+            raise InterruptedError("已手动中断")
         if job["status"] == "error":
             raise RuntimeError(job.get("error") or "生成失败")
         if job["status"] == "done":
@@ -2970,12 +3109,12 @@ def wait_job(cfg, job_id, run_id):
         time.sleep(4)
 
 
-def agent_worker(cfg, run_id, start=0, revise=None):
+def agent_worker(cfg, run_id, start=0, revise=None, execute=False):
     try:
         run = next(r for r in agent_runs() if r["id"] == run_id)
         cfg = copy.deepcopy(cfg)
         cfg["agent"]["provider"] = run.get("planner") or cfg["agent"]["provider"]
-        if revise is not None or not run.get("plan"):
+        if not execute or revise is not None or not run.get("plan"):
             agent_update(run_id, status="planning")
             plan, meta = agent_plan(cfg, run, revise)
             if revise is not None:  # first segment whose contract changed; everything after it re-chains
@@ -2988,12 +3127,23 @@ def agent_worker(cfg, run_id, start=0, revise=None):
                         start += 1
                 agent_log(run_id, f"修改：{revise} → 从第 {start + 1} 段开始重做")
             segs = (run.get("segments") or [])[:start] + [{"status": "waiting"} for _ in plan["segments"][start:]]
-            run = agent_update(run_id, plan=plan, plan_meta=meta, segments=segs, status="generating", final=None)
-            agent_log(run_id, f"规划完成（{meta['seconds']} 秒，{meta['rounds']} 輪）" +
-                      (f"；仍有提醒：{'；'.join(meta['errors'])}" if meta["errors"] else ""))
+            run = agent_update(
+                run_id, plan=plan, plan_meta=meta, segments=segs,
+                status="generating" if execute else "awaiting_confirm",
+                confirm_start=start, final=None, error=None,
+            )
+            agent_log(run_id, f"规划完成（{meta['seconds']} 秒，{meta['rounds']} 轮）" +
+                      (f"；仍有提醒：{'；'.join(meta['errors'])}" if meta["errors"] else "") +
+                      ("" if execute else " — 请确认分镜后开始生成"))
+            if not execute:
+                return
         plan = run["plan"]
         prev_asset = run["segments"][start - 1].get("asset") if start > 0 else None
         for k in range(start, len(plan["segments"])):
+            if run_id in AGENT_CANCEL:
+                agent_update(run_id, status="cancelled", error="已手动中断")
+                agent_log(run_id, "已手动中断 ⏹")
+                return
             seg = plan["segments"][k]
             tray = [{"id": aid, "use_audio": True, "extend": False} for aid in run["images"]]
             if prev_asset and run.get("chain", True):
@@ -3006,6 +3156,10 @@ def agent_worker(cfg, run_id, start=0, revise=None):
             segs = agent_runs_get(run_id)["segments"]
             segs[k] = {"status": "rewriting", "prompt": req["prompt"]}
             agent_update(run_id, segments=segs)
+            if run_id in AGENT_CANCEL:
+                agent_update(run_id, status="cancelled", error="已手动中断")
+                agent_log(run_id, "已手动中断 ⏹")
+                return
             req["final_prompt"] = rewrite(cfg, req)["prompt"]
             job = generate(cfg, req)
             segs[k].update(status="generating", job=job["id"])
@@ -3019,6 +3173,9 @@ def agent_worker(cfg, run_id, start=0, revise=None):
         final_job = next((j for j in load_json(JOBS_PATH, []) if j["id"] == last.get("job")), {})
         agent_update(run_id, status="done", final={"full_video": final_job.get("full_video"), "video": final_job.get("video")})
         agent_log(run_id, "完成 🎬")
+    except InterruptedError:
+        agent_update(run_id, status="cancelled", error="已手动中断")
+        agent_log(run_id, "已手动中断 ⏹")
     except Exception as e:
         agent_update(run_id, status="error", error=f"{type(e).__name__}: {e}")
     finally:
@@ -3058,13 +3215,42 @@ def agent_start(cfg, b):
     return run
 
 
+def agent_confirm(cfg, b):
+    run = agent_runs_get(b["id"])
+    if run["status"] not in ("awaiting_confirm", "cancelled", "error"):
+        raise ValueError("当前短片不在待确认状态")
+    if not run.get("plan"):
+        raise ValueError("还没有规划可以确认")
+    AGENT_CANCEL.discard(run["id"])
+    start = int(run.get("confirm_start") or 0)
+    if b.get("plan"):
+        agent_update(run["id"], plan=b["plan"])
+    agent_log(run["id"], "已确认规划，开始逐段生成 🎬")
+    threading.Thread(target=agent_worker, args=(cfg, run["id"], start), kwargs={"execute": True}, daemon=True).start()
+    return agent_update(run["id"], status="generating", error=None)
+
+
+def agent_stop(cfg, run_id):
+    AGENT_CANCEL.add(run_id)
+    run = agent_runs_get(run_id)
+    for seg in run.get("segments") or []:
+        if seg.get("status") == "generating" and seg.get("job"):
+            try:
+                cancel_job(cfg, seg["job"])
+            except Exception:
+                _comfy_interrupt_and_dequeue(cfg, [seg["job"]])
+    if run["status"] in ("awaiting_confirm", "queued", "planning"):
+        return agent_update(run_id, status="cancelled", error="已手动中断")
+    return run
+
+
 def agent_revise(cfg, b):
     run = agent_runs_get(b["id"])
     if run["status"] in ("planning", "generating"):
         raise ValueError("这支短片还在做，等它好了再改（或先停止）")
     if not run.get("plan"):
         raise ValueError("还没有规划可以改")
-    threading.Thread(target=agent_worker, args=(cfg, run["id"]), kwargs={"revise": b["message"]}, daemon=True).start()
+    threading.Thread(target=agent_worker, args=(cfg, run["id"]), kwargs={"revise": b["message"], "execute": False}, daemon=True).start()
     return agent_update(run["id"], status="planning")
 
 
@@ -3209,7 +3395,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/anima/batch":
                 return self.send_json(start_anima_batch(cfg, self.body_json()))
             if url.path == "/api/anima/batch/cancel":
-                return self.send_json(cancel_anima_batch(self.body_json().get("id")))
+                return self.send_json(cancel_anima_batch(self.body_json().get("id"), cfg))
             if url.path == "/api/anima/star":
                 b = self.body_json()
                 return self.send_json(star_anima_job(b["id"], b.get("starred", True)))
@@ -3232,9 +3418,11 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/agent/revise":
                 require_full_mode(cfg)
                 return self.send_json(agent_revise(cfg, self.body_json()))
+            if url.path == "/api/agent/confirm":
+                require_full_mode(cfg)
+                return self.send_json(agent_confirm(cfg, self.body_json()))
             if url.path == "/api/agent/stop":
-                AGENT_CANCEL.add(self.body_json()["id"])
-                return self.send_json({"ok": True})
+                return self.send_json(agent_stop(cfg, self.body_json()["id"]))
             if url.path == "/api/long_video/start":
                 require_full_mode(cfg)
                 return self.send_json(start_long_video(cfg, self.body_json()))
@@ -3243,7 +3431,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(split_long_video_shots(cfg, self.body_json()))
             if url.path == "/api/long_video/cancel":
                 require_full_mode(cfg)
-                return self.send_json(cancel_long_video(self.body_json().get("id")))
+                return self.send_json(cancel_long_video(self.body_json().get("id"), cfg))
+            if url.path == "/api/jobs/cancel":
+                return self.send_json(cancel_job(cfg, self.body_json().get("id")))
+            if url.path == "/api/interrupt":
+                return self.send_json(interrupt_all(cfg))
             if url.path == "/api/jobs/delete":
                 job_id = self.body_json()["id"]
                 with lock:

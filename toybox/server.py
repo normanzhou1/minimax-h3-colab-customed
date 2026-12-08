@@ -1492,8 +1492,37 @@ def active_job_count():
     return count
 
 
+def has_active_comfy_job():
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+    return any(j.get("status") in ("queued", "running", "joining") for j in jobs)
+
+
 def has_active_job():
     return active_job_count() > 0
+
+
+def reconcile_stale_runs():
+    """Mark leftover running/generating records from a dead process as cancelled on startup."""
+    now = time.time()
+    for p_lock, path, active_states in (
+        (ANIMA_BATCH_LOCK, ANIMA_BATCH_PATH, ("running",)),
+        (LONG_VIDEO_LOCK, LONG_VIDEOS_PATH, ("running",)),
+        (AGENT_LOCK, AGENT_PATH, ("queued", "planning", "generating")),
+    ):
+        with p_lock:
+            if not path.exists():
+                continue
+            rows = load_json(path, [])
+            changed = False
+            for r in rows:
+                if r.get("status") in active_states:
+                    r["status"] = "cancelled"
+                    r["error"] = "服务重启，前次后台任务已中止"
+                    r["finished"] = now
+                    changed = True
+            if changed:
+                save_json(path, rows)
 
 
 def is_generation_busy():
@@ -1640,8 +1669,9 @@ def list_loras(cfg):
     return deduped
 
 
-def generate(cfg, req):
-    if has_active_job():
+def generate(cfg, req, internal=False):
+    busy = has_active_comfy_job() if internal else has_active_job()
+    if busy:
         raise BusyError("目前已有生成任务正在运行，为防止 L4 24GB 显存溢出，请等待当前任务完成后再试")
     if not GEN_LOCK.acquire(blocking=False):
         raise BusyError("目前已有生成任务正在运行，为防止 L4 24GB 显存溢出，请等待当前任务完成后再试")
@@ -2567,7 +2597,7 @@ def _long_video_worker(cfg, run_id, req, seg_specs):
                 "fast": bool(req.get("fast", True)),
                 "seed": None,
             }
-            job = generate(cfg, seg_req)
+            job = generate(cfg, seg_req, internal=True)
             _lv_update(run_id, active_job_id=job["id"])
             while True:
                 if run_id in LONG_VIDEO_CANCEL:
@@ -3161,7 +3191,7 @@ def agent_worker(cfg, run_id, start=0, revise=None, execute=False):
                 agent_log(run_id, "已手动中断 ⏹")
                 return
             req["final_prompt"] = rewrite(cfg, req)["prompt"]
-            job = generate(cfg, req)
+            job = generate(cfg, req, internal=True)
             segs[k].update(status="generating", job=job["id"])
             agent_update(run_id, segments=segs)
             job = wait_job(cfg, job["id"], run_id)
@@ -3477,6 +3507,7 @@ if __name__ == "__main__":
 
     LIBRARY.mkdir(parents=True, exist_ok=True)
     OUTPUTS.mkdir(parents=True, exist_ok=True)
+    reconcile_stale_runs()
     if not MOCK_MODE:
         n = restore_inputs(load_config())
         if n:

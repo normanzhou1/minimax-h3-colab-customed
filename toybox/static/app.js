@@ -960,6 +960,40 @@ async function loadLoras() {
 }
 
 let lastAnimaJob = null;
+let animaSavedParams = null;
+
+function applyAnimaTurbo(on) {
+  const notice = $("#animaTurboNotice");
+  const stepsEl = $("#animaSteps");
+  const cfgEl = $("#animaCfg");
+  const sampEl = $("#animaSampler");
+  if (on) {
+    if (!animaSavedParams) {
+      animaSavedParams = { steps: stepsEl.value, cfg: cfgEl.value, sampler: sampEl.value };
+    }
+    stepsEl.min = "8";
+    stepsEl.max = "12";
+    const curSteps = +stepsEl.value || 10;
+    stepsEl.value = String(Math.max(8, Math.min(12, curSteps === 30 ? 10 : curSteps)));
+    cfgEl.value = "1";
+    sampEl.value = "euler";
+    if (notice) notice.hidden = false;
+  } else {
+    stepsEl.min = "1";
+    stepsEl.max = "100";
+    if (animaSavedParams) {
+      stepsEl.value = animaSavedParams.steps;
+      cfgEl.value = animaSavedParams.cfg;
+      sampEl.value = animaSavedParams.sampler;
+      animaSavedParams = null;
+    } else {
+      stepsEl.value = "30";
+      cfgEl.value = "4.5";
+      sampEl.value = "er_sde";
+    }
+    if (notice) notice.hidden = true;
+  }
+}
 
 async function generateAnima() {
   const prompt = $("#animaPrompt").value.trim();
@@ -969,13 +1003,16 @@ async function generateAnima() {
   const oldText = btn.textContent;
   btn.textContent = "⏳ 生成中…";
   try {
+    const turbo = !!$("#animaTurbo")?.checked;
     const body = {
       prompt,
       negative_prompt: $("#animaNeg").value.trim(),
       width: +$("#animaWidth").value || 1024,
       height: +$("#animaHeight").value || 1024,
-      steps: +$("#animaSteps").value || 30,
-      cfg: +$("#animaCfg").value || 4.5,
+      steps: +$("#animaSteps").value || (turbo ? 10 : 30),
+      cfg: +$("#animaCfg").value || (turbo ? 1.0 : 4.5),
+      sampler: $("#animaSampler")?.value || (turbo ? "euler" : "er_sde"),
+      turbo,
       seed: $("#animaSeed").value ? +$("#animaSeed").value : null,
       lora_name: $("#animaLora").value || "None",
       lora_strength: +$("#animaLoraStrength").value,
@@ -1066,6 +1103,7 @@ function bind() {
     $("#animaHeight").value = b.dataset.h;
   });
   $("#btnAnimaGen").addEventListener("click", generateAnima);
+  $("#animaTurbo")?.addEventListener("change", e => applyAnimaTurbo(e.target.checked));
   $("#btnAnimaToH3").addEventListener("click", () => {
     if (lastAnimaJob) imageToVideo(lastAnimaJob).catch(err => toast(err.message, true));
   });

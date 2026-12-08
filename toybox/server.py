@@ -139,6 +139,11 @@ DEFAULT_CONFIG = {
         "vae": os.environ.get("ANIMA_VAE", "qwen_image_vae.safetensors"),
         "sampler": "er_sde",
         "scheduler": "simple",
+        "turbo_lora": os.environ.get("ANIMA_TURBO_LORA_REL", "anima/anima-turbo-lora-v0.2.safetensors"),
+        "turbo_steps": 10,
+        "turbo_cfg": 1.0,
+        "turbo_sampler": "euler",
+        "turbo_scheduler": "simple",
         "lora_dir": os.environ.get("H3_LORA_DIR", ""),
     },
     # 🖼 图片 tab: Qwen-Image 2.1 with ComfyUI's own template wiring (TextEncodeQwenImage21 + KSampler, cfg 1)
@@ -1807,6 +1812,101 @@ def _mock_anima_worker(job_id, w, h):
         save_json(JOBS_PATH, jobs)
 
 
+def build_anima_workflow(cfg, req, wf=None):
+    """Build and patch the Anima workflow graph, supporting dual-LoRA (Drive custom + Turbo)."""
+    anima_cfg = cfg["anima"]
+    if wf is None:
+        wf_path = Path(anima_cfg["workflow_path"])
+        if not wf_path.is_file():
+            raise RuntimeError(f"找不到 Anima 工作流模板：{wf_path}")
+        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    else:
+        wf = copy.deepcopy(wf)
+
+    prompt = (req.get("prompt") or "").strip()
+    w = max(256, min(2048, int(req.get("width") or 1024)))
+    h = max(256, min(2048, int(req.get("height") or 1024)))
+    if is_t4_compat(cfg):
+        # Clamp oversized resolutions on 15GB T4 to avoid OOM
+        w = min(1280, w)
+        h = min(1280, h)
+        if w * h > 1280 * 1024:
+            scale = (1280 * 1024 / (w * h)) ** 0.5
+            w = max(256, (int(w * scale) // 64) * 64)
+            h = max(256, (int(h * scale) // 64) * 64)
+
+    turbo = bool(req.get("turbo", False))
+    if turbo:
+        steps = max(8, min(12, int(req.get("steps") or anima_cfg.get("turbo_steps", 10))))
+        cfg_val = float(anima_cfg.get("turbo_cfg", 1.0))
+        sampler_name = anima_cfg.get("turbo_sampler", "euler")
+        scheduler = anima_cfg.get("turbo_scheduler", "simple")
+    else:
+        steps = max(1, min(100, int(req.get("steps") or 30)))
+        cfg_val = float(req.get("cfg") if req.get("cfg") not in (None, "") else 4.5)
+        sampler_name = (req.get("sampler") or anima_cfg.get("sampler", "er_sde")).strip()
+        scheduler = (req.get("scheduler") or anima_cfg.get("scheduler", "simple")).strip()
+
+    raw_seed = req.get("seed")
+    seed = int(raw_seed) if raw_seed not in (None, "", -1) else random.randint(0, 2**48)
+    neg = (req.get("negative_prompt") or "worst quality, low quality, score_1, score_2, score_3").strip()
+    lora_name = (req.get("lora_name") or "None").strip()
+    lora_strength = float(req.get("lora_strength") if req.get("lora_strength") not in (None, "") else 0.8)
+    has_custom_lora = not (lora_name in ("", "None") or lora_strength <= 0)
+
+    batch_size = int(req.get("batch_size") or 1)
+    if is_t4_compat(cfg):
+        batch_size = 1
+    else:
+        batch_size = max(1, min(4, batch_size))
+
+    wf["1"]["inputs"]["unet_name"] = anima_cfg.get("unet", "anima-base-v1.0.safetensors")
+    wf["2"]["inputs"]["clip_name"] = anima_cfg.get("clip", "qwen_3_06b_base.safetensors")
+    wf["3"]["inputs"]["vae_name"] = anima_cfg.get("vae", "qwen_image_vae.safetensors")
+    wf["5"]["inputs"]["text"] = prompt
+    wf["6"]["inputs"]["text"] = neg
+    wf["7"]["inputs"]["width"] = w
+    wf["7"]["inputs"]["height"] = h
+    wf["7"]["inputs"]["batch_size"] = batch_size
+    wf["8"]["inputs"]["seed"] = seed
+    wf["8"]["inputs"]["steps"] = steps
+    wf["8"]["inputs"]["cfg"] = cfg_val
+    wf["8"]["inputs"]["sampler_name"] = sampler_name
+    wf["8"]["inputs"]["scheduler"] = scheduler
+
+    if has_custom_lora:
+        wf["4"]["inputs"]["model"] = ["1", 0]
+        wf["4"]["inputs"]["clip"] = ["2", 0]
+        wf["4"]["inputs"]["lora_name"] = lora_name
+        wf["4"]["inputs"]["strength_model"] = lora_strength
+        wf["4"]["inputs"]["strength_clip"] = lora_strength
+    else:
+        wf.pop("4", None)
+
+    if turbo and "11" in wf:
+        wf["11"]["inputs"]["lora_name"] = anima_cfg.get("turbo_lora", "anima/anima-turbo-lora-v0.2.safetensors")
+        wf["11"]["inputs"]["strength_model"] = 1.0
+        wf["11"]["inputs"]["strength_clip"] = 1.0
+        wf["11"]["inputs"]["model"] = ["4", 0] if has_custom_lora else ["1", 0]
+        wf["11"]["inputs"]["clip"] = ["4", 1] if has_custom_lora else ["2", 0]
+        wf["5"]["inputs"]["clip"] = ["11", 1]
+        wf["6"]["inputs"]["clip"] = ["11", 1]
+        wf["8"]["inputs"]["model"] = ["11", 0]
+    else:
+        wf.pop("11", None)
+        wf["5"]["inputs"]["clip"] = ["4", 1] if has_custom_lora else ["2", 0]
+        wf["6"]["inputs"]["clip"] = ["4", 1] if has_custom_lora else ["2", 0]
+        wf["8"]["inputs"]["model"] = ["4", 0] if has_custom_lora else ["1", 0]
+
+    params = {
+        "prompt": prompt, "negative_prompt": neg, "width": w, "height": h,
+        "steps": steps, "cfg": cfg_val, "sampler": sampler_name, "scheduler": scheduler,
+        "seed": seed, "lora_name": lora_name, "lora_strength": lora_strength,
+        "turbo": turbo, "batch_size": batch_size,
+    }
+    return wf, params
+
+
 def generate_anima(cfg, req):
     prompt = (req.get("prompt") or "").strip()
     if not prompt:
@@ -1818,31 +1918,17 @@ def generate_anima(cfg, req):
 
     try:
         ensure_model_vram(cfg, "anima")
-        w = max(256, min(2048, int(req.get("width") or 1024)))
-        h = max(256, min(2048, int(req.get("height") or 1024)))
-        if is_t4_compat(cfg):
-            # Clamp oversized resolutions on 15GB T4 to avoid OOM
-            w = min(1280, w)
-            h = min(1280, h)
-            if w * h > 1280 * 1024:
-                scale = (1280 * 1024 / (w * h)) ** 0.5
-                w = max(256, (int(w * scale) // 64) * 64)
-                h = max(256, (int(h * scale) // 64) * 64)
-        steps = max(1, min(100, int(req.get("steps") or 30)))
-        cfg_val = float(req.get("cfg") if req.get("cfg") not in (None, "") else 4.5)
-        raw_seed = req.get("seed")
-        seed = int(raw_seed) if raw_seed not in (None, "", -1) else random.randint(0, 2**48)
-        neg = (req.get("negative_prompt") or "worst quality, low quality, score_1, score_2, score_3").strip()
-        lora_name = (req.get("lora_name") or "None").strip()
-        lora_strength = float(req.get("lora_strength") if req.get("lora_strength") not in (None, "") else 0.8)
+        wf, p = build_anima_workflow(cfg, req)
 
         if MOCK_MODE:
             job_id = uuid.uuid4().hex[:12]
             job = {
                 "id": job_id, "created": time.time(), "status": "running", "mode": "image",
-                "task": "Anima", "prompt": prompt, "final_prompt": prompt, "negative_prompt": neg,
-                "seed": seed, "width": w, "height": h, "steps": steps, "cfg": cfg_val,
-                "lora_name": lora_name, "lora_strength": lora_strength,
+                "task": "Anima", "prompt": p["prompt"], "final_prompt": p["prompt"],
+                "negative_prompt": p["negative_prompt"], "seed": p["seed"],
+                "width": p["width"], "height": p["height"], "steps": p["steps"], "cfg": p["cfg"],
+                "sampler": p["sampler"], "scheduler": p["scheduler"], "turbo": p["turbo"],
+                "lora_name": p["lora_name"], "lora_strength": p["lora_strength"],
                 "engine": "anima",
                 "progress": {"stage": "draw", "percent": 15, "eta": 2, "live": True},
             }
@@ -1850,43 +1936,18 @@ def generate_anima(cfg, req):
                 jobs = load_json(JOBS_PATH, [])
                 jobs.insert(0, job)
                 save_json(JOBS_PATH, jobs)
-            threading.Thread(target=_mock_anima_worker, args=(job_id, w, h), daemon=True).start()
+            threading.Thread(target=_mock_anima_worker, args=(job_id, p["width"], p["height"]), daemon=True).start()
             return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
 
-        anima_cfg = cfg["anima"]
-        wf_path = Path(anima_cfg["workflow_path"])
-        if not wf_path.is_file():
-            raise RuntimeError(f"找不到 Anima 工作流模板：{wf_path}")
-        wf = json.loads(wf_path.read_text(encoding="utf-8"))
         validate_and_adapt_anima_workflow(cfg, wf)
-
-        wf["1"]["inputs"]["unet_name"] = anima_cfg.get("unet", "anima-base-v1.0.safetensors")
-        wf["2"]["inputs"]["clip_name"] = anima_cfg.get("clip", "qwen_3_06b_base.safetensors")
-        wf["3"]["inputs"]["vae_name"] = anima_cfg.get("vae", "qwen_image_vae.safetensors")
-        wf["5"]["inputs"]["text"] = prompt
-        wf["6"]["inputs"]["text"] = neg
-        wf["7"]["inputs"]["width"] = w
-        wf["7"]["inputs"]["height"] = h
-        wf["8"]["inputs"]["seed"] = seed
-        wf["8"]["inputs"]["steps"] = steps
-        wf["8"]["inputs"]["cfg"] = cfg_val
-
-        if lora_name in ("", "None") or lora_strength <= 0:
-            wf.pop("4", None)
-            wf["5"]["inputs"]["clip"] = ["2", 0]
-            wf["6"]["inputs"]["clip"] = ["2", 0]
-            wf["8"]["inputs"]["model"] = ["1", 0]
-        else:
-            wf["4"]["inputs"]["lora_name"] = lora_name
-            wf["4"]["inputs"]["strength_model"] = lora_strength
-            wf["4"]["inputs"]["strength_clip"] = lora_strength
-
         prompt_id = queue_prompt(cfg, wf)
         job = {
             "id": prompt_id, "created": time.time(), "status": "queued", "mode": "image",
-            "task": "Anima", "prompt": prompt, "final_prompt": prompt, "negative_prompt": neg,
-            "seed": seed, "width": w, "height": h, "steps": steps, "cfg": cfg_val,
-            "lora_name": lora_name, "lora_strength": lora_strength,
+            "task": "Anima", "prompt": p["prompt"], "final_prompt": p["prompt"],
+            "negative_prompt": p["negative_prompt"], "seed": p["seed"],
+            "width": p["width"], "height": p["height"], "steps": p["steps"], "cfg": p["cfg"],
+            "sampler": p["sampler"], "scheduler": p["scheduler"], "turbo": p["turbo"],
+            "lora_name": p["lora_name"], "lora_strength": p["lora_strength"],
             "engine": "anima",
         }
         with lock:

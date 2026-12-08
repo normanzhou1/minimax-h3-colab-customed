@@ -30,18 +30,28 @@
       "strength_clip": 0.8
     }
   },
+  "11": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "model": ["4", 0],
+      "clip": ["4", 1],
+      "lora_name": "anima/anima-turbo-lora-v0.2.safetensors",
+      "strength_model": 0.0,
+      "strength_clip": 0.0
+    }
+  },
   "5": {
     "class_type": "CLIPTextEncode",
     "inputs": {
       "text": "",
-      "clip": ["4", 1]
+      "clip": ["11", 1]
     }
   },
   "6": {
     "class_type": "CLIPTextEncode",
     "inputs": {
       "text": "worst quality, low quality, score_1, score_2, score_3, blurry, watermark, text",
-      "clip": ["4", 1]
+      "clip": ["11", 1]
     }
   },
   "7": {
@@ -55,7 +65,7 @@
   "8": {
     "class_type": "KSampler",
     "inputs": {
-      "model": ["4", 0],
+      "model": ["11", 0],
       "positive": ["5", 0],
       "negative": ["6", 0],
       "latent_image": ["7", 0],

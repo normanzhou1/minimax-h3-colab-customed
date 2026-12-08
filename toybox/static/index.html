@@ -178,7 +178,7 @@
           <div class="opt"><label>高度 (Height)</label><input id="animaHeight" type="number" min="256" max="2048" step="64" value="1024"></div>
         </div>
         <div class="rewrite-row">
-          <span class="hint">Anima Base v1 · 自动显存保护</span>
+          <label class="switch"><input id="animaTurbo" type="checkbox"><span></span> ⚡ 快速出图 (Turbo) <small class="hint">8–12 步</small></label>
           <div class="actions">
             <button id="btnAnimaGen" type="button" class="pill big blue">🎨 生成 Anima 图片</button>
           </div>
@@ -195,7 +195,9 @@
       </div>
 
       <div id="animaAdvPane" class="anima-subpane" hidden>
+        <div id="animaTurboNotice" class="notice-banner" hidden>⚡ Turbo 参数联动生效中：采样器已切换为 <b>euler</b>（调度器 <b>simple</b>），CFG <b>1.0</b>，步数限制为 <b>8–12</b> 步；关闭快速出图后恢复原参数。</div>
         <div class="options anima-opts">
+          <div class="opt"><label>采样器 (Sampler)</label><select id="animaSampler"><option value="er_sde">er_sde</option><option value="euler">euler</option><option value="euler_ancestral">euler_ancestral</option></select></div>
           <div class="opt"><label>步数 (Steps)</label><input id="animaSteps" type="number" min="1" max="100" value="30"></div>
           <div class="opt"><label>CFG</label><input id="animaCfg" type="number" min="1" max="20" step="0.5" value="4.5"></div>
           <div class="opt"><label>Seed（留空＝随机）</label><input id="animaSeed" type="number" placeholder="随机"></div>

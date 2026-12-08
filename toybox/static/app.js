@@ -337,6 +337,11 @@ function setMode(mode) {
   $("#agentPanel").hidden = !isAgent;
   $("#rewriteBox").hidden = isAgent || isLong || isAnima || isProjects || isSettings || !$("#rewriteText").value;
   if (isLong) loadLongRuns();
+  const recBadge = $("#gemma4RecBadge");
+  if (recBadge) {
+    const g4Ok = !!state.config?.rewriter_status?.gemma4_12b_pe_abliterated?.available;
+    recBadge.hidden = !(g4Ok && (mode === "text" || mode === "frames"));
+  }
   if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成图片" : "🎬 生成视频";
   if (state.config && !isAnima && !isSettings) checkRewriter();
   $("#prompt").placeholder = PLACEHOLDER[mode] || "";
@@ -427,6 +432,7 @@ function requestBody() {
     seconds: +$("#seconds").value, aspect: state.aspect, resolution: state.resolution, intensity: state.intensity,
     anime_style: !!$("#animeStyleToggle")?.checked,
     anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
+    rewriter_key: $("#videoRewriterSelect")?.value || "",
     skill: $("#skill").value, seed: $("#seed").value === "" ? null : +$("#seed").value, fast: $("#fastMode").checked,
   };
 }
@@ -775,7 +781,10 @@ async function startAgent() {
   const customOn = !!($("#agentCustomSysToggle")?.checked && state.agentCustomConfirmed);
   await api("api/agent/start", {
     instruction: prompt, images, total: +$("#agentSeconds").value, aspect: state.aspect,
-    resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value,
+    resolution: state.resolution, intensity: state.intensity,
+    planner: $("#agentPlanner").value,
+    director_backend: $("#agentPlanner").value,
+    segment_rewriter: $("#agentSegRewriter")?.value || "qwen3_5_9b",
     anime_style: !!$("#animeStyleToggle")?.checked,
     anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
     custom_system_confirmed: customOn,
@@ -838,8 +847,69 @@ async function loadConfig() {
     state.config.aspects.map(a => `<button data-v="${a}">${a}</button>`).join("");
   $("#imgSizeSeg").innerHTML = (state.config.image_sizes || []).map(v => `<button data-v="${v}">${v}</button>`).join("");
   syncSegs();
+  populateRewriterSelectors();
   checkRewriter();
   applyT4Compat();
+}
+
+function updateAgentDirectorHint() {
+  const v = $("#agentPlanner")?.value;
+  const hint = $("#agentLocalDirectorHint");
+  if (hint) hint.hidden = !(v === "local_qwen3_5_9b" || v === "local_gemma4_12b_pe");
+}
+
+function populateRewriterSelectors() {
+  const stMap = state.config?.rewriter_status || {};
+  const prefs = loadUiPrefs();
+  const vidSel = $("#videoRewriterSelect");
+  const defSel = $("#cfgDefaultRewriter");
+  const statusCard = $("#rewriterStatusCard");
+  const entries = Object.values(stMap);
+
+  if (vidSel && entries.length) {
+    const activeDefault = state.config?.config?.rewriters?.active || "qwen3_5_9b";
+    vidSel.innerHTML = entries.map(r =>
+      `<option value="${esc(r.key)}" ${r.available ? "" : "disabled"}>${esc(r.label)}${r.available ? "" : "（未在启动时下载）"}</option>`
+    ).join("");
+    const want = prefs.videoRewriter && stMap[prefs.videoRewriter]?.available ? prefs.videoRewriter : activeDefault;
+    if (stMap[want]?.available) vidSel.value = want;
+  }
+  if (defSel && entries.length) {
+    const activeDefault = state.config?.config?.rewriters?.active || "qwen3_5_9b";
+    defSel.innerHTML = entries.map(r =>
+      `<option value="${esc(r.key)}" ${r.available ? "" : "disabled"}>${esc(r.label)}${r.available ? "" : "（未在启动时下载）"}</option>`
+    ).join("");
+    defSel.value = activeDefault;
+  }
+  if (statusCard && entries.length) {
+    statusCard.innerHTML = entries.map(r =>
+      `<div>${r.available ? "✅" : "⚪"} <b>${esc(r.label)}</b> · 精度: <code>${esc(r.precision || "-")}</code>${r.model ? ` · <code>${esc(r.model)}</code>` : ""}</div>`
+    ).join("");
+  }
+
+  const agPlan = $("#agentPlanner");
+  if (agPlan) {
+    const qOk = !!stMap.qwen3_5_9b?.available;
+    const gOk = !!stMap.gemma4_12b_pe_abliterated?.available;
+    for (const opt of agPlan.options) {
+      if (opt.value === "local_qwen3_5_9b") opt.disabled = !qOk;
+      if (opt.value === "local_gemma4_12b_pe") opt.disabled = !gOk;
+    }
+    if (prefs.agentPlanner && !agPlan.querySelector(`option[value="${prefs.agentPlanner}"]`)?.disabled) {
+      agPlan.value = prefs.agentPlanner;
+    }
+    updateAgentDirectorHint();
+  }
+  const agSeg = $("#agentSegRewriter");
+  if (agSeg) {
+    for (const opt of agSeg.options) {
+      if (opt.value === "qwen3_5_9b") opt.disabled = !stMap.qwen3_5_9b?.available;
+      if (opt.value === "gemma4_12b_pe_abliterated") opt.disabled = !stMap.gemma4_12b_pe_abliterated?.available;
+    }
+    if (prefs.agentSegRewriter && !agSeg.querySelector(`option[value="${prefs.agentSegRewriter}"]`)?.disabled) {
+      agSeg.value = prefs.agentSegRewriter;
+    }
+  }
 }
 
 function applyT4Compat() {
@@ -886,9 +956,14 @@ async function checkRewriter() {
   const imageLocal = state.mode === "image" && (rw.provider || "local") === "local";
   let ok = !imageLocal && rw.provider && rw.provider !== "local";
   if (!ok && !imageLocal) {
-    let models = [];
-    try { models = await api("api/models"); } catch (e) { return; }
-    ok = models.includes(rw.model);
+    const stMap = state.config?.rewriter_status || {};
+    if (stMap.qwen3_5_9b?.available || stMap.gemma4_12b_pe_abliterated?.available) {
+      ok = true;
+    } else {
+      let models = [];
+      try { models = await api("api/models"); } catch (e) { return; }
+      ok = models.includes(rw.model);
+    }
   }
   const sw = $("#useRewrite");
   if (!ok) sw.checked = false;
@@ -1015,6 +1090,9 @@ async function saveSettings() {
     supports_vision: $("#cfgAgentVision").checked,
   });
   c.comfy_url = $("#cfgUrl").value.trim();
+  if ($("#cfgDefaultRewriter")?.value) {
+    c.rewriters = Object.assign(c.rewriters || {}, { active: $("#cfgDefaultRewriter").value });
+  }
   const sel = [...document.querySelectorAll("[data-lora]")];
   c.loras = Object.assign(c.loras || {}, {
     drama: sel.filter(s => s.value === "drama").map(s => s.dataset.lora),
@@ -1564,6 +1642,9 @@ function bind() {
   $("#btnConfirmRewriteGen")?.addEventListener("click", () => { state.rewriteConfirmed = true; doGenerate(); });
   $("#btnGenerate").addEventListener("click", doGenerate);
   $("#btnAgent").addEventListener("click", () => startAgent().catch(e => toast(e.message, true)));
+  $("#videoRewriterSelect")?.addEventListener("change", e => saveUiPrefs({ videoRewriter: e.target.value }));
+  $("#agentPlanner")?.addEventListener("change", e => { saveUiPrefs({ agentPlanner: e.target.value }); updateAgentDirectorHint(); });
+  $("#agentSegRewriter")?.addEventListener("change", e => saveUiPrefs({ agentSegRewriter: e.target.value }));
   $("#agentCustomSysToggle")?.addEventListener("change", e => {
     if (e.target.checked && !state.agentCustomConfirmed) {
       e.target.checked = false;

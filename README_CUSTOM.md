@@ -68,6 +68,13 @@
     - **提示词改写确认**：开启 `✨ 提示词改写` 时，点击「生成视频/图片」或「改写预览」后会先展开改写结果框供用户检查或编辑，必须手动点击 **✅ 确认改写并开始生成** 才提交任务。
     - **短片 Agent 规划确认**：Agent 生成分镜规划后先进入 `待确认规划` 状态，需用户检查（或先通过一句话修改）后点击 **✅ 确认规划并开始生成** 才开始逐段生成视频。
 
+14. **双改写器共存（Qwen3.5 9B w4a8 + Gemma4 12B H3-PE 去审查版）与短片导演解耦**
+    - **模型与磁盘分级（`scripts/rewriter_tier.py`）**：保留原版 `minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors`，并在完整模式下支持并行下载 `Wuli-art/Gemma4-for-MiniMax-H3-Prompt-Extend` 的 **Abliterated 去审查微调版**（`Gemma-4-12B-it-Abliterated/gemma4_12b_it_Abliterated_h3_pe_int8.safetensors` / `bf16`；全档位严禁选用 FP8）。
+      - `l4` / `a100_40g`：要求可用磁盘 `>= 90 GiB`（自动锁定 INT8，不足 `90 GiB` 回退仅保留 Qwen3.5 9B）；
+      - `a100_80g`：INT8 需 `>= 115 GiB`，`GEMMA4_H3_PE_PRECISION = "bf16"` 需 `>= 125 GiB`。
+    - **显存强卸载与 Ollama 保护**：每次本地改写、切换改写器、本地导演规划完成以及进入 `WF.json` 生视频前，后端均强制调用 ComfyUI `POST /free` 卸载显存；当外部端点指向本地 Ollama（`127.0.0.1:11434` / `localhost:11434`）时自动注入 `keep_alive: 0` 与 `num_ctx: 16384`。
+    - **推荐短片 Agent 解耦组合**：① 导演规划模型选用通用 LLM（如 DeepSeek / Gemini / 本地 Ollama）稳定输出多段 JSON 分镜；② 分段改写模型选用 `Gemma4 12B H3-PE 去审查版`（全模式细节更强）或 `Qwen3.5 9B w4a8`（轻量极速）逐段扩写 H3 提示词。
+
 ---
 
 ## Colab 启动步骤

@@ -73,6 +73,7 @@
 | `minimax_h3_ref2va_pruned_bf16` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | A100-80G 高配主模型 |
 | `minimax_h3_video_vae_int8_convrot` / `_fp16` | Comfy-Org/MiniMax-H3 | 视频 VAE（L4 用 int8，A100 用 fp16） |
 | `qwen3vl_32b_minimax_h3_nvfp4_awq` + `audio_vae_fp32` | Comfy-Org/MiniMax-H3 | H3 文本编码器与音频 VAE |
+| `gemma4_12b_it_Abliterated_h3_pe_int8` / `_bf16` | [Wuli-art/Gemma4-for-MiniMax-H3-Prompt-Extend](https://huggingface.co/Wuli-art/Gemma4-for-MiniMax-H3-Prompt-Extend) | Gemma4 12B H3-PE 去审查版全模式改写器（严禁 FP8） |
 | `H3_Ref2V_Anime_Slider_v1` | [adf99/H3_Ref2V_Anime_Slider_v1](https://huggingface.co/adf99/H3_Ref2V_Anime_Slider_v1) | H3 二次元画风特化 LoRA |
 | `h3_antiburn_universal_v1` | [Imagineer13/H3-Anti-Burn-LoRA](https://huggingface.co/Imagineer13/H3-Anti-Burn-LoRA) | 长视频延伸防面部烧毁 LoRA |
 | `anima-base-v1.0` + `qwen_3_06b_base` + `qwen_image_vae` | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) | Anima 文生图核心套件（约 4.5 GB） |

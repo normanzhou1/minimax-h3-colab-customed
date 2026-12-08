@@ -144,8 +144,27 @@
     <div id="mainAdvPane" hidden>
       <div class="options adv-opts" id="advOpts">
         <div class="opt" data-only="agent">
-          <label>规划模型</label>
-          <select id="agentPlanner"><option value="openai">🔌 OpenAI 兼容（DeepSeek 等）</option><option value="gemini">💎 Gemini</option></select>
+          <label>① 导演规划模型（写分镜 JSON）</label>
+          <select id="agentPlanner">
+            <option value="openai">🔌 外部 API / DeepSeek / 本地 Ollama</option>
+            <option value="gemini">💎 Gemini</option>
+            <option value="local_qwen3_5_9b">🧸 本地 Qwen3.5 9B w4a8</option>
+            <option value="local_gemma4_12b_pe">✨ 本地 Gemma4 12B H3-PE 去审查版</option>
+          </select>
+          <small id="agentLocalDirectorHint" class="hint" hidden>提示：该模型为单段 H3 提示词专才微调版，生成长剧本多段 JSON 时若偶发格式校验失败，建议改用通用 LLM（DeepSeek / Gemini / 本地 Ollama）做导演规划，搭配本模型做逐段改写。</small>
+        </div>
+        <div class="opt" data-only="agent">
+          <label>② 分段改写模型（扩写 H3 提示词）</label>
+          <select id="agentSegRewriter">
+            <option value="qwen3_5_9b">Qwen3.5 9B w4a8（轻量极速）</option>
+            <option value="gemma4_12b_pe_abliterated">Gemma4 12B H3-PE 去审查版（细节更强）</option>
+            <option value="openai_api">外部 API / 本地 Ollama</option>
+            <option value="none">跳过二次改写（仅用导演输出）</option>
+          </select>
+        </div>
+        <div class="opt" data-only="video">
+          <label>提示词改写模型 <span id="gemma4RecBadge" class="badge" style="background:var(--accent-dim);color:#9ec0ff;" hidden>推荐 Gemma4 H3-PE</span></label>
+          <select id="videoRewriterSelect"></select>
         </div>
         <div class="opt" data-only="video agent">
           <label>分辨率</label>
@@ -287,6 +306,8 @@
         <div class="settings-body">
           <fieldset>
             <legend>✨ 提示词改写</legend>
+            <div id="rewriterStatusCard" class="notice-banner" style="background:var(--surface);border-color:var(--border);color:var(--muted);"></div>
+            <label>全局默认改写模型 <select id="cfgDefaultRewriter"></select></label>
             <div class="providers" id="cfgProvider">
               <label class="prov"><input type="radio" name="provider" value="local"><span><b>🧸 本地小模型</b><small>H3 官方 9B 改写模型，在 ComfyUI 里跑，不用密钥</small></span></label>
               <label class="prov"><input type="radio" name="provider" value="gemini"><span><b>💎 Gemini</b><small>Google Gemini API，需要密钥</small></span></label>

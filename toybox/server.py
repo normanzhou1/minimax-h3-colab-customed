@@ -140,7 +140,14 @@ DEFAULT_CONFIG = {
     "long_video": {"anti_burn_strength": 0.5, "audio_crossfade": 0.15},
     "intensity_multipliers": {"low": 0.6, "mid": 1.0, "high": 1.3},
     # extension (H3 Motion Context): frames of the source tail pinned into the new clip
-    "extend": {"context_length": "22", "audio_context_length": 24, "tail_seconds": 3.0},
+    "extend": {
+        "context_length": "22",
+        "audio_context_length": 18,
+        "tail_seconds": 3.0,
+        "hold": "pinned",
+        "geiru_drop": False,
+        "sound_release": 12,
+    },
     # Colab: unload the 9B rewriter right after it answers, so it never sits in RAM next to the H3 models
     "free_after_rewrite": False,
     # 🤖 短片 Agent: the planner that turns refs + one instruction into a segment contract.
@@ -1157,6 +1164,13 @@ def rewrite_local(cfg, system, parts, job_id):
 GEMMA4_VISION = "<|image><|image|><|image|>"
 
 
+GEMMA4_ANIME_SPECIALIZATION = """[二次元动画生成特化规范 / 2D Anime Specialization]
+- 画风质感：默认强化 2D 日式赛璐璐（cel-shaded）与剧场版动画电影画风，明确要求线条利落、色块分层通透、赛璐璐高光与柔和环境光影，严禁出现 3D CGI 塑料质感或写实真人皮肤纹理。
+- 角色演绎与微表情：细致刻画动漫角色的高光眼神、瞳孔变化、微风拂动发丝（hair physics）、服饰褶皱飘动与配饰反光，保证多镜头间服装、发色、配饰高度一致。
+- 作画运镜与特效（Sakuga）：善用动态推镜、低角度仰拍、跟随追踪、速度线、动态模糊、逆光轮廓光（rim light）、丁达尔效应光束，以及花瓣、光粒、能量流等二次元氛围特效。
+- 听觉匹配：搭配清脆真实的二次元拟音（衣料摩挲、脚步、兵器/魔法碰撞特效）与日系动画配乐氛围。"""
+
+
 def build_gemma4_rewrite_wf(cfg, system, parts, task, job_id):
     """Build ComfyUI API workflow for Wuli-art Gemma4-12B-Abliterated H3-PE (FL2VA or Ref2VA)."""
     g_cfg = cfg.get("rewriters", {}).get("gemma4_12b_pe_abliterated", {})
@@ -1176,7 +1190,8 @@ def build_gemma4_rewrite_wf(cfg, system, parts, task, job_id):
             imgs.append(p)
     vision_prefix = GEMMA4_VISION * len(imgs)
     user_text = f"{vision_prefix}{''.join(body_parts).strip()}"
-    prompt = f"<|turn>system\n{system}<turn|>\n<|turn>user\n{user_text}<turn|>\n<|turn>model\n"
+    sys_full = f"{system}\n\n{GEMMA4_ANIME_SPECIALIZATION}"
+    prompt = f"<|turn>system\n{sys_full}<turn|>\n<|turn>user\n{user_text}<turn|>\n<|turn>model\n"
     wf["2"]["inputs"]["prompt"] = prompt
     wf["2"]["inputs"]["sampling_mode.seed"] = random.randint(0, 2**31 - 1)
 
@@ -1466,6 +1481,24 @@ def bypass(wf, node_id, port="model"):
     del wf[node_id]
 
 
+def _autofill_node_defaults(cfg, wf, node_id):
+    """Best-effort fill any newly added required widget defaults from ComfyUI /object_info."""
+    if MOCK_MODE or node_id not in wf:
+        return
+    try:
+        ctype = wf[node_id].get("class_type")
+        info = get_object_info(cfg).get(ctype, {})
+        req_inputs = info.get("input", {}).get("required", {})
+        cur_inputs = wf[node_id].setdefault("inputs", {})
+        for k, spec in req_inputs.items():
+            if k in cur_inputs:
+                continue
+            if isinstance(spec, list) and len(spec) >= 2 and isinstance(spec[1], dict) and "default" in spec[1]:
+                cur_inputs[k] = spec[1]["default"]
+    except Exception:
+        pass
+
+
 def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     wf = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
     if N_UNET in wf and cfg.get("h3_unet"):
@@ -1529,8 +1562,13 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
         wf["ec"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["ev", 0]}}
         wf["mc"] = {"class_type": "MiniMaxH3MotionContext", "inputs": {
             "conditioning": [N_BRIDGE, 0], "vae": [N_VAE, 0], "latent": [N_COND, 1],
-            "context_length": str(ext["context_length"]), "audio_context_length": int(ext["audio_context_length"]),
+            "context_length": str(ext.get("context_length", "22")),
+            "audio_context_length": int(ext.get("audio_context_length", 18)),
+            "hold": str(ext.get("hold", "pinned")),
+            "geiru_drop": bool(ext.get("geiru_drop", False)),
+            "sound_release": int(ext.get("sound_release", 12)),
             "context_frames": ["ec", 0], "audio_vae": [N_AVAE, 0], "context_audio": ["ec", 1]}}
+        _autofill_node_defaults(cfg, wf, "mc")
         wf[N_SAMPLER]["inputs"]["positive"] = ["mc", 0]
         wf["mt"] = {"class_type": "MiniMaxH3MotionContextTrim", "inputs": {
             "images": images, "trim_frames": ["mc", 1], "audio": audio, "fps": float(FPS), "match_tail": True}}
@@ -2957,6 +2995,8 @@ def split_long_video_shots(cfg, body):
         return {"shots": shots, "director": director_used}
 
     sys_p = LONG_SHOT_SPLIT_SYSTEM.format(n=n, total=total)
+    if use_local_gemma:
+        sys_p = f"{sys_p}\n\n{GEMMA4_ANIME_SPECIALIZATION}"
     user_parts = [("text", f"长视频总创意（总时长 {total} 秒，拆分为 {n} 个详细分镜）：\n{text}")]
     if use_local_gemma:
         raw = agent_chat_local_comfy(cfg, "local_gemma4_12b_pe", sys_p, user_parts)
@@ -3117,11 +3157,13 @@ AGENT_SYSTEM_SCHEMA = """[不可覆盖的 JSON 输出硬约束]
 AGENT_SYSTEM = AGENT_SYSTEM_ROLE + "\n\n" + AGENT_SYSTEM_SCHEMA
 
 
-GEMMA4_DIRECTOR_GUIDANCE = """[本地 Gemma4 导演专项指令]
+GEMMA4_DIRECTOR_GUIDANCE = f"""[本地 Gemma4 导演专项指令]
 你同时承担「分镜拆分」与「单镜精细导演」双重职责：
 - 必须先将故事合理拆分为多段因果连贯的分镜，每段只完成一个核心事件；
 - 在每个分镜的 action 中，务必详尽写出具体的景别（特写/中景/全景）、运镜方式（推/拉/摇/移/跟拍）、光影色彩、主体神态姿态、肢体细节与构图空间关系；
-- 在 sound 中写出具体的环境底噪与动作同步拟音；在 end_state 中精确锁定该段最后一帧的人物站位、朝向、手部动作与光线，确保下一段无缝衔接。"""
+- 在 sound 中写出具体的环境底噪与动作同步拟音；在 end_state 中精确锁定该段最后一帧的人物站位、朝向、手部动作与光线，确保下一段无缝衔接。
+
+{GEMMA4_ANIME_SPECIALIZATION}"""
 
 
 def build_agent_system_prompt(labels, total, n, custom_prompt="", custom_confirmed=False, local_gemma=False):

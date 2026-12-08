@@ -104,6 +104,29 @@ DEFAULT_CONFIG = {
         "gemini": {"api_key": "", "model": "gemini-3.8-flash"},
         "openai": {"base_url": "", "api_key": "", "model": ""},
     },
+    "rewriters": {
+        "active": "qwen3_5_9b",
+        "qwen3_5_9b": {
+            "label": "Qwen3.5 9B w4a8（轻量极速 · Ref2VA）",
+            "model": "minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors",
+            "type": "local",
+            "precision": "w4a8",
+        },
+        "gemma4_12b_pe_abliterated": {
+            "label": "Gemma4 12B H3-PE 去审查版（全模式 · 细节更强）",
+            "model": os.environ.get("H3_GEMMA4_PE_FILE") or "gemma4_12b_it_Abliterated_h3_pe_int8.safetensors",
+            "type": "local",
+            "precision": os.environ.get("H3_GEMMA4_PE_PRECISION") or "int8",
+            "workflows": {
+                "fl2va": str(ROOT / "workflows" / "minimax_h3_gemma4_pe_fl2va.json"),
+                "ref2va": str(ROOT / "workflows" / "minimax_h3_gemma4_pe_ref2va.json"),
+            },
+        },
+        "openai_api": {
+            "label": "外部 API / 本地 Ollama",
+            "type": "openai",
+        },
+    },
     # 快速模式 (default on): fewer SelfLift steps, half at low resolution and half at high
     "steps": {"normal": [12, 6], "fast": [8, 4]},
     # LoRA node ids in WF.json. "drama" LoRAs always apply; "action" LoRAs apply only
@@ -125,6 +148,8 @@ DEFAULT_CONFIG = {
     # gemini = Google API, key read from key_file at call time (never copied into config or the browser)
     "agent": {
         "provider": "openai",
+        "director_backend": "openai",
+        "segment_rewriter": "qwen3_5_9b",
         "base_url": "https://api.deepseek.com/v1",
         "api_key": "",
         "model": "deepseek-chat",
@@ -1021,8 +1046,77 @@ def jpeg_b64(im):
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def free_comfy_vram(cfg, reason=""):
+    """Force ComfyUI to unload cached models and free GPU VRAM."""
+    global ACTIVE_MODEL
+    with VRAM_STATE_LOCK:
+        if MOCK_MODE:
+            MOCK_VRAM["used_gb"] = 0.8 if is_t4_compat(cfg) else 1.2
+        else:
+            try:
+                comfy(cfg, "/free", {"unload_models": True, "free_memory": True}, timeout=30)
+                time.sleep(0.3)
+            except Exception as e:
+                print(f"[vram] Warning: /free failed ({reason}): {e}")
+        ACTIVE_MODEL = None
+        if reason:
+            print(f"[vram] Unloaded ComfyUI models ({reason})")
+
+
+def get_rewriter_status(cfg):
+    """Return availability & precision info for each registered prompt rewriter."""
+    rws = cfg.get("rewriters") or {}
+    env_avail = os.environ.get("H3_AVAILABLE_REWRITERS", "").strip()
+    env_set = {x.strip() for x in env_avail.split(",") if x.strip()} if env_avail else None
+    t4 = is_t4_compat(cfg)
+
+    def _local_ok(key, model_name):
+        if t4:
+            return False
+        if env_set is not None:
+            return key in env_set
+        if MOCK_MODE:
+            return True
+        if COMFY_DIR:
+            return (COMFY_DIR / "models" / "text_encoders" / model_name).is_file()
+        return False
+
+    q_cfg = rws.get("qwen3_5_9b") or {}
+    g_cfg = rws.get("gemma4_12b_pe_abliterated") or {}
+    q_model = q_cfg.get("model") or cfg.get("rewriter", {}).get("model", "minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors")
+    g_model = os.environ.get("H3_GEMMA4_PE_FILE") or cfg.get("gemma4_pe_file") or g_cfg.get("model", "gemma4_12b_it_Abliterated_h3_pe_int8.safetensors")
+    g_prec = os.environ.get("H3_GEMMA4_PE_PRECISION") or cfg.get("gemma4_pe_precision") or g_cfg.get("precision", "int8")
+    return {
+        "qwen3_5_9b": {
+            "key": "qwen3_5_9b",
+            "label": q_cfg.get("label", "Qwen3.5 9B w4a8（轻量极速 · Ref2VA）"),
+            "type": "local",
+            "model": q_model,
+            "precision": q_cfg.get("precision", "w4a8"),
+            "available": _local_ok("qwen3_5_9b", q_model),
+        },
+        "gemma4_12b_pe_abliterated": {
+            "key": "gemma4_12b_pe_abliterated",
+            "label": g_cfg.get("label", "Gemma4 12B H3-PE 去审查版（全模式 · 细节更强）"),
+            "type": "local",
+            "model": g_model,
+            "precision": g_prec,
+            "available": _local_ok("gemma4_12b_pe_abliterated", g_model),
+        },
+        "openai_api": {
+            "key": "openai_api",
+            "label": (rws.get("openai_api") or {}).get("label", "外部 API / 本地 Ollama"),
+            "type": "openai",
+            "model": cfg.get("rewriter", {}).get("openai", {}).get("model", ""),
+            "precision": "API",
+            "available": True,
+        },
+    }
+
+
 def rewrite_local(cfg, system, parts, job_id):
     """ComfyUI TextGenerate with the quantized H3 rewriter: raw Qwen3.5 chat text + vision images."""
+    ensure_model_vram(cfg, "rewriter:qwen3_5_9b")
     rw = cfg["rewriter"]
     body = "".join(p if kind == "text" else VISION for kind, p in parts)
     raw = (f"<|im_start|>system\n{system}<|im_end|>\n"
@@ -1056,11 +1150,61 @@ def rewrite_local(cfg, system, parts, job_id):
     finally:
         for name in names:
             (inp / name).unlink(missing_ok=True)
-    if cfg.get("free_after_rewrite"):
-        try:
-            comfy(cfg, "/free", {"unload_models": True, "free_memory": True})
-        except Exception:
-            pass
+        free_comfy_vram(cfg, "post-qwen-rewrite")
+    return "".join(entry["outputs"].get("3", {}).get("text", [])).strip()
+
+
+GEMMA4_VISION = "<|image><|image|><|image|>"
+
+
+def build_gemma4_rewrite_wf(cfg, system, parts, task, job_id):
+    """Build ComfyUI API workflow for Wuli-art Gemma4-12B-Abliterated H3-PE (FL2VA or Ref2VA)."""
+    g_cfg = cfg.get("rewriters", {}).get("gemma4_12b_pe_abliterated", {})
+    wfs = g_cfg.get("workflows") or {}
+    wf_key = "ref2va" if task == "Ref2VA" else "fl2va"
+    wf_path = Path(wfs.get(wf_key) or (ROOT / "workflows" / f"minimax_h3_gemma4_pe_{wf_key}.json"))
+    wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    model_file = os.environ.get("H3_GEMMA4_PE_FILE") or cfg.get("gemma4_pe_file") or g_cfg.get("model", "gemma4_12b_it_Abliterated_h3_pe_int8.safetensors")
+    wf["1"]["inputs"]["clip_name"] = model_file
+
+    body_parts = []
+    imgs = []
+    for kind, p in parts:
+        if kind == "text":
+            body_parts.append(p)
+        elif kind == "image":
+            imgs.append(p)
+    vision_prefix = GEMMA4_VISION * len(imgs)
+    user_text = f"{vision_prefix}{''.join(body_parts).strip()}"
+    prompt = f"<|turn>system\n{system}<turn|>\n<|turn>user\n{user_text}<turn|>\n<|turn>model\n"
+    wf["2"]["inputs"]["prompt"] = prompt
+    wf["2"]["inputs"]["sampling_mode.seed"] = random.randint(0, 2**31 - 1)
+
+    names = []
+    inp = Path(cfg["comfy_input_dir"])
+    for idx, im in enumerate(imgs, 1):
+        name = f"h3fe_g4_{job_id}_{idx}.jpg"
+        if not MOCK_MODE:
+            inp.mkdir(parents=True, exist_ok=True)
+            im.save(inp / name, quality=92)
+        names.append(name)
+        nid = f"gi{idx}"
+        wf[nid] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        wf["2"]["inputs"][f"images.image{idx}"] = [nid, 0]
+    return wf, names, wf_path.name
+
+
+def rewrite_local_gemma4(cfg, system, parts, task, job_id):
+    """Run Wuli-art Gemma4-12B-Abliterated H3-PE inside ComfyUI with mandatory VRAM unload."""
+    ensure_model_vram(cfg, "rewriter:gemma4_12b_pe_abliterated")
+    wf, names, _ = build_gemma4_rewrite_wf(cfg, system, parts, task, job_id)
+    inp = Path(cfg["comfy_input_dir"])
+    try:
+        entry = wait_prompt(cfg, queue_prompt(cfg, wf))
+    finally:
+        for name in names:
+            (inp / name).unlink(missing_ok=True)
+        free_comfy_vram(cfg, "post-gemma4-rewrite")
     return "".join(entry["outputs"].get("3", {}).get("text", [])).strip()
 
 
@@ -1136,9 +1280,13 @@ def rewrite_openai(oa, rw, system, parts, max_tokens=None):
     else:
         content = "\n".join(str(p) for _, p in parts)
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": content}]
+    base_url = oa.get("base_url") or ""
     payload = {"model": (oa.get("model") or "").strip() or "default", "messages": messages,
                "temperature": float(rw["temperature"]), "top_p": float(rw["top_p"]),
                "max_tokens": int(max_tokens or rw["max_length"])}
+    if "127.0.0.1:11434" in base_url or "localhost:11434" in base_url:
+        payload["keep_alive"] = 0
+        payload["options"] = {"num_ctx": 16384}
     headers = {"Authorization": "Bearer " + oa["api_key"]} if oa.get("api_key") else {}
     try:
         out = http_json(openai_url(oa.get("base_url")), payload, headers)
@@ -1169,14 +1317,40 @@ def rewrite(cfg, req):
     duration = float(req["seconds"])
     system, parts = rewrite_message(cfg, tagged, chosen, task, duration, req.get("skill"), src)
     rw = cfg["rewriter"]
+    rewriter_key = (req.get("rewriter_key") or "").strip()
     provider = rw.get("provider", "local")
+    status_map = get_rewriter_status(cfg)
     t0 = time.time()
-    if provider == "gemini":
+
+    if rewriter_key:
+        if rewriter_key == "openai_api":
+            text = rewrite_openai(rw["openai"], rw, system, parts)
+            used_mode = "openai_api"
+        elif rewriter_key in ("qwen3_5_9b", "gemma4_12b_pe_abliterated"):
+            st = status_map.get(rewriter_key) or {}
+            if not st.get("available"):
+                raise ValueError(f"改写模型 {st.get('label', rewriter_key)} 未在启动时下载，无法调用")
+            if rewriter_key == "gemma4_12b_pe_abliterated":
+                text = rewrite_local_gemma4(cfg, system, parts, task, uuid.uuid4().hex[:8])
+            else:
+                text = rewrite_local(cfg, system, parts, uuid.uuid4().hex[:8])
+            used_mode = rewriter_key
+        else:
+            raise ValueError(f"未知的提示词改写模型：{rewriter_key}")
+    elif provider == "gemini":
         text = rewrite_gemini(rw["gemini"], rw, system, parts)
+        used_mode = "gemini"
     elif provider == "openai":
         text = rewrite_openai(rw["openai"], rw, system, parts)
+        used_mode = "openai"
     else:
-        text = rewrite_local(cfg, system, parts, uuid.uuid4().hex[:8])
+        active_local = (cfg.get("rewriters") or {}).get("active", "qwen3_5_9b")
+        if active_local == "gemma4_12b_pe_abliterated" and (status_map.get("gemma4_12b_pe_abliterated") or {}).get("available"):
+            text = rewrite_local_gemma4(cfg, system, parts, task, uuid.uuid4().hex[:8])
+            used_mode = "gemma4_12b_pe_abliterated"
+        else:
+            text = rewrite_local(cfg, system, parts, uuid.uuid4().hex[:8])
+            used_mode = "qwen3_5_9b"
     text = re.sub(r"^```\w*\n|\n```$", "", text.strip())
     if task != "Ref2VA":
         text = normalize_base(text, task, duration)
@@ -1185,7 +1359,7 @@ def rewrite(cfg, req):
         stats = load_json(STATS_PATH, DEFAULT_STATS)
         stats["rewrite"] = round(stats["rewrite"] * 0.6 + used * 0.4, 1)
         save_json(STATS_PATH, stats)
-    return {"prompt": text, "seconds_used": used, "task": task, "provider": provider}
+    return {"prompt": text, "seconds_used": used, "task": task, "provider": used_mode}
 
 
 def test_rewriter(cfg, body):
@@ -1546,6 +1720,7 @@ def ensure_model_vram(cfg, target_model):
                     time.sleep(0.5)
                 except Exception as e:
                     print(f"[vram] Warning: /free failed before switching {ACTIVE_MODEL} -> {target_model}: {e}")
+            print(f"[vram] Unloaded ComfyUI models (switch {ACTIVE_MODEL} -> {target_model})")
         ACTIVE_MODEL = target_model
         if MOCK_MODE:
             usage_map = _MOCK_USAGE_T4 if t4 else _MOCK_USAGE_BY_MODEL
@@ -2943,11 +3118,43 @@ def _resolve_agent_openai(cfg):
     return {"base_url": ag.get("base_url", ""), "api_key": ag.get("api_key", ""), "model": ag.get("model", "")}
 
 
+def agent_chat_local_comfy(cfg, model_key, system, parts):
+    """Use a local ComfyUI text model (Qwen3.5 9B or Gemma4 12B H3-PE) as the Short-Video Agent director."""
+    rw_key = "gemma4_12b_pe_abliterated" if model_key == "local_gemma4_12b_pe" else "qwen3_5_9b"
+    st = get_rewriter_status(cfg).get(rw_key) or {}
+    if not st.get("available"):
+        raise ValueError(f"本地导演模型 {st.get('label', rw_key)} 未在启动时下载，无法调用")
+    ensure_model_vram(cfg, f"director:{rw_key}")
+    try:
+        if MOCK_MODE:
+            return json.dumps({
+                "title": f"Local {rw_key} Mock 短片",
+                "logline": "本地 ComfyUI 模型生成的两段式分镜规划",
+                "bible": {"characters": [{"ref": "图片1", "name": "主角", "look": "动漫风格少女"}],
+                          "location": "柔和夕阳下的街道", "style": "动画电影质感"},
+                "segments": [
+                    {"seconds": 10, "refs": ["图片1"], "action": "主角站在街角望向远方，微风吹动头发，镜头缓缓推进。",
+                     "dialogue": [], "sound": "微风与远处城市环境音", "end_state": "主角转身看向镜头微笑"},
+                    {"seconds": 10, "refs": ["图片1"], "action": "主角向前迈步走进夕阳的光晕中，镜头跟随拉远。",
+                     "dialogue": [], "sound": "轻快脚步声", "end_state": "主角背影渐渐融入金色夕阳"},
+                ],
+            }, ensure_ascii=False)
+        job_id = uuid.uuid4().hex[:8]
+        if rw_key == "gemma4_12b_pe_abliterated":
+            return rewrite_local_gemma4(cfg, system, parts, "Ref2VA", job_id)
+        return rewrite_local(cfg, system, parts, job_id)
+    finally:
+        free_comfy_vram(cfg, f"post-director-{rw_key}")
+
+
 def agent_chat(cfg, system, parts):
-    """The planner: OpenAI-compatible (DeepSeek / local MoE) or Gemini."""
+    """The planner: OpenAI-compatible (DeepSeek / Ollama), Gemini, or local ComfyUI models."""
     ag = cfg["agent"]
+    backend = ag.get("director_backend") or ag.get("provider") or "openai"
+    if backend in ("local_qwen3_5_9b", "local_gemma4_12b_pe"):
+        return agent_chat_local_comfy(cfg, backend, system, parts)
     knobs = {"temperature": float(ag["temperature"]), "top_p": 0.9, "max_length": 4096}
-    if ag.get("provider") == "gemini":
+    if backend == "gemini":
         key_file = Path(ag.get("gemini_key_file") or "")
         key = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else cfg["rewriter"]["gemini"].get("api_key", "")
         return rewrite_gemini({"api_key": key, "model": ag.get("gemini_model")}, knobs, system, parts, max_tokens=8192)
@@ -3143,7 +3350,9 @@ def agent_worker(cfg, run_id, start=0, revise=None, execute=False):
     try:
         run = next(r for r in agent_runs() if r["id"] == run_id)
         cfg = copy.deepcopy(cfg)
-        cfg["agent"]["provider"] = run.get("planner") or cfg["agent"]["provider"]
+        director = run.get("director_backend") or run.get("planner") or cfg["agent"].get("director_backend") or cfg["agent"]["provider"]
+        cfg["agent"]["director_backend"] = director
+        cfg["agent"]["provider"] = director
         if not execute or revise is not None or not run.get("plan"):
             agent_update(run_id, status="planning")
             plan, meta = agent_plan(cfg, run, revise)
@@ -3190,7 +3399,12 @@ def agent_worker(cfg, run_id, start=0, revise=None, execute=False):
                 agent_update(run_id, status="cancelled", error="已手动中断")
                 agent_log(run_id, "已手动中断 ⏹")
                 return
-            req["final_prompt"] = rewrite(cfg, req)["prompt"]
+            seg_rw = run.get("segment_rewriter") or cfg["agent"].get("segment_rewriter") or "qwen3_5_9b"
+            if seg_rw == "none":
+                req["final_prompt"] = req["prompt"]
+            else:
+                req["rewriter_key"] = seg_rw
+                req["final_prompt"] = rewrite(cfg, req)["prompt"]
             job = generate(cfg, req, internal=True)
             segs[k].update(status="generating", job=job["id"])
             agent_update(run_id, segments=segs)
@@ -3227,6 +3441,12 @@ def agent_start(cfg, b):
     folder = folder_action({"action": "create", "name": "🤖 " + b["instruction"][:12]})[-1]["id"]
     custom_confirmed = bool(b.get("custom_system_confirmed", False))
     custom_prompt = str(b.get("custom_system_prompt") or "").strip()[:2000] if custom_confirmed else ""
+    director = b.get("director_backend") or b.get("planner") or cfg["agent"].get("director_backend") or cfg["agent"]["provider"]
+    if director not in ("openai", "gemini", "local_qwen3_5_9b", "local_gemma4_12b_pe"):
+        director = cfg["agent"]["provider"]
+    seg_rw = b.get("segment_rewriter") or cfg["agent"].get("segment_rewriter") or "qwen3_5_9b"
+    if seg_rw not in ("qwen3_5_9b", "gemma4_12b_pe_abliterated", "openai_api", "none"):
+        seg_rw = "qwen3_5_9b"
     run = {"id": run_id, "created": time.time(), "status": "queued", "instruction": b["instruction"], "images": images,
            "total": total, "aspect": b.get("aspect", "9:16") if b.get("aspect") != "auto" else "9:16",
            "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"),
@@ -3236,7 +3456,10 @@ def agent_start(cfg, b):
            "custom_system_prompt": custom_prompt,
            "skill": b.get("skill", ""),
            "chain": bool(b.get("chain", True)), "folder": folder,
-           "planner": b.get("planner") if b.get("planner") in ("openai", "gemini") else cfg["agent"]["provider"], "log": []}
+           "planner": director,
+           "director_backend": director,
+           "segment_rewriter": seg_rw,
+           "log": []}
     with AGENT_LOCK:
         runs = agent_runs()
         runs.insert(0, run)
@@ -3358,6 +3581,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE, "t4_compat": is_t4_compat(cfg),
                                        "gpu_tier": tier,
                                        "precision": _tier_precision_label(cfg, tier),
+                                       "rewriter_status": get_rewriter_status(cfg),
                                        "queue_count": active_job_count()})
             if url.path == "/api/models":
                 if MOCK_MODE:

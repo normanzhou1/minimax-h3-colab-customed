@@ -856,6 +856,8 @@ function updateAgentDirectorHint() {
   const v = $("#agentPlanner")?.value;
   const hint = $("#agentLocalDirectorHint");
   if (hint) hint.hidden = !(v === "local_qwen3_5_9b" || v === "local_gemma4_12b_pe");
+  const sw = $("#agentUseLocalGemma");
+  if (sw && !sw.disabled) sw.checked = (v === "local_gemma4_12b_pe");
 }
 
 function populateRewriterSelectors() {
@@ -897,6 +899,18 @@ function populateRewriterSelectors() {
     }
     if (prefs.agentPlanner && !agPlan.querySelector(`option[value="${prefs.agentPlanner}"]`)?.disabled) {
       agPlan.value = prefs.agentPlanner;
+    }
+    const gSw = $("#agentUseLocalGemma");
+    if (gSw) {
+      gSw.disabled = !gOk;
+      if (!gOk && agPlan.value === "local_gemma4_12b_pe") agPlan.value = "openai";
+      gSw.closest("label").title = gOk ? "使用本地 Gemma4 12B H3-PE 去审查版直接作为短片导演" : "Gemma4 12B H3-PE 未在启动时下载";
+    }
+    const lSw = $("#longUseLocalGemma");
+    if (lSw) {
+      lSw.disabled = !gOk;
+      if (gOk && typeof prefs.longUseLocalGemma === "boolean") lSw.checked = prefs.longUseLocalGemma;
+      lSw.closest("label").title = gOk ? "使用本地 Gemma4 12B H3-PE 去审查版拆分并细化每个分镜" : "Gemma4 12B H3-PE 未在启动时下载";
     }
     updateAgentDirectorHint();
   }
@@ -1134,13 +1148,19 @@ async function loadVram() {
   }
 }
 
-async function clearVram() {
-  const btn = $("#btnClearVram");
+async function clearVram(force = false) {
+  const btn = force ? $("#btnForceClearVram") : $("#btnClearVram");
+  if (force && !confirm("确认强制清理？将立即中断当前所有运行中的任务并卸载显存中的模型。")) return;
   btn.disabled = true;
   try {
-    await api("api/vram/clear", {});
-    await loadVram();
-    toast("显存已释放");
+    await api("api/vram/clear", { force });
+    if (force) {
+      await Promise.all([loadJobs(), loadVram(), pollAnimaBatch(), loadLongRuns(), loadRuns()]);
+      toast("已强制关停运行中模型并释放全部显存 💥");
+    } else {
+      await loadVram();
+      toast("显存已释放");
+    }
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -1412,7 +1432,8 @@ function bind() {
   });
   for (const id of ["#cfgGemKey", "#cfgOaKey", "#cfgAgentKey"]) $(id).addEventListener("input", e => (e.target.dataset.clear = ""));
   $("#btnVerifyAgent").addEventListener("click", verifyAgent);
-  $("#btnClearVram").addEventListener("click", clearVram);
+  $("#btnClearVram").addEventListener("click", () => clearVram(false));
+  $("#btnForceClearVram")?.addEventListener("click", () => clearVram(true));
   $("#btnRefreshLoras").addEventListener("click", loadLoras);
   $("#btnInterrupt")?.addEventListener("click", async () => {
     const btn = $("#btnInterrupt");
@@ -1538,11 +1559,17 @@ function bind() {
   });
   $("#btnSplitShots")?.addEventListener("click", async () => {
     try {
-      const r = await api("api/long_video/split", { prompt: $("#prompt").value.trim(), total_seconds: +$("#longTotalSec").value || 20 });
+      const use_local_gemma = !!$("#longUseLocalGemma")?.checked;
+      const r = await api("api/long_video/split", {
+        prompt: $("#prompt").value.trim(),
+        total_seconds: +$("#longTotalSec").value || 20,
+        use_local_gemma,
+      });
       $("#longShotsInput").value = (r.shots || []).map(s => `${s.seconds} | ${s.prompt}`).join("\n");
-      toast(`已拆分为 ${r.shots.length} 个短镜头 ✨`);
+      toast(`已拆分为 ${r.shots.length} 个详细分镜${r.director === "local_gemma4_12b_pe" ? "（本地 Gemma4 指导）" : ""} ✨`);
     } catch (e) { toast(e.message, true); }
   });
+  $("#longUseLocalGemma")?.addEventListener("change", e => saveUiPrefs({ longUseLocalGemma: e.target.checked }));
   $("#btnLongVideo")?.addEventListener("click", () => startLongVideo().catch(e => toast(e.message, true)));
   $("#longPanel")?.addEventListener("click", e => {
     const id = e.target.dataset.lvstop;
@@ -1642,6 +1669,19 @@ function bind() {
   $("#btnConfirmRewriteGen")?.addEventListener("click", () => { state.rewriteConfirmed = true; doGenerate(); });
   $("#btnGenerate").addEventListener("click", doGenerate);
   $("#btnAgent").addEventListener("click", () => startAgent().catch(e => toast(e.message, true)));
+  $("#agentUseLocalGemma")?.addEventListener("change", e => {
+    const agPlan = $("#agentPlanner");
+    if (!agPlan) return;
+    if (e.target.checked) {
+      if (!agPlan.querySelector('option[value="local_gemma4_12b_pe"]')?.disabled) {
+        agPlan.value = "local_gemma4_12b_pe";
+      }
+    } else if (agPlan.value === "local_gemma4_12b_pe") {
+      agPlan.value = "openai";
+    }
+    saveUiPrefs({ agentPlanner: agPlan.value });
+    updateAgentDirectorHint();
+  });
   $("#videoRewriterSelect")?.addEventListener("change", e => saveUiPrefs({ videoRewriter: e.target.value }));
   $("#agentPlanner")?.addEventListener("change", e => { saveUiPrefs({ agentPlanner: e.target.value }); updateAgentDirectorHint(); });
   $("#agentSegRewriter")?.addEventListener("change", e => saveUiPrefs({ agentSegRewriter: e.target.value }));

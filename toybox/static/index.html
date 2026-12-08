@@ -24,6 +24,7 @@
       <div class="vram-bar"><i id="vramBar"></i></div>
       <span id="vramText" class="vram-text">-- / -- GB</span>
       <button id="btnClearVram" class="pill small" title="释放 ComfyUI 模型显存">🧹 清理显存</button>
+      <button id="btnForceClearVram" type="button" class="pill small danger" title="强制中断当前所有运行中的任务并卸载模型释放显存（异常卡死时重置）">💥 强制清理</button>
     </div>
     <span id="queueBadge" class="pill status-chip" title="当前排队或运行中的任务数">队列 0</span>
     <button id="btnInterrupt" type="button" class="pill small danger" hidden title="立即中断当前排队或运行中的任务">⏹ 中断当前任务</button>
@@ -135,7 +136,10 @@
       <div id="longMultiShotWrap" class="anima-grid" hidden>
         <div class="area-head">
           <span>多短镜头分镜列表（每段 ≤ 15 秒，硬切转场）</span>
-          <button id="btnSplitShots" type="button" class="pill small blue">✨ AI 拆分上方描述为分镜</button>
+          <div class="actions">
+            <label class="switch" title="使用本地 Gemma4 12B H3-PE 去审查版拆分并细化每个分镜"><input id="longUseLocalGemma" type="checkbox"><span></span> ✨ 启用本地 Gemma4 分镜指导</label>
+            <button id="btnSplitShots" type="button" class="pill small blue">✨ AI 拆分上方描述为分镜</button>
+          </div>
         </div>
         <textarea id="longShotsInput" rows="4" placeholder="每行一个镜头，例如：&#10;5 | 少女站在雨夜霓虹街头回头看镜头&#10;5 | 她撑起透明雨伞走向街角咖啡馆&#10;5 | 推开木门，暖黄灯光映在她的脸上"></textarea>
       </div>
@@ -386,7 +390,7 @@
     </div>
     <div id="longPanel" class="agent-panel" hidden></div>
     <div class="rewrite-row" id="agentRow" hidden>
-      <span class="hint">一次规划整支短片 → 逐段生成并自动接起来；做好之后可以在下面用一句话修改</span>
+      <label class="switch" title="使用本地 Gemma4 12B H3-PE 去审查版作为导演模型，同时拆分分镜与设计单镜细节"><input id="agentUseLocalGemma" type="checkbox"><span></span> ✨ 启用本地 Gemma4 指导</label>
       <div class="actions"><button id="btnAgent" class="pill big blue">🤖 开始做短片</button></div>
     </div>
     <div id="agentPanel" class="agent-panel" hidden></div>

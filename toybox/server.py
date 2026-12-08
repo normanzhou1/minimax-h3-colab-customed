@@ -1791,12 +1791,16 @@ def get_vram_stats(cfg):
     }
 
 
-def clear_vram(cfg):
+def clear_vram(cfg, force=False):
     global ACTIVE_MODEL
+    if force:
+        interrupt_all(cfg)
+        free_comfy_vram(cfg, "force-clear-vram")
+        return {"ok": True, "forced": True, "active_model": None, "vram": get_vram_stats(cfg)}
     if is_generation_busy():
-        raise BusyError("目前有任务正在推理，请完成后再清理显存")
+        raise BusyError("目前有任务正在推理，请完成后再清理显存（如异常卡死可使用强制清理）")
     if not GEN_LOCK.acquire(blocking=False):
-        raise BusyError("目前有任务正在推理，请完成后再清理显存")
+        raise BusyError("目前有任务正在推理，请完成后再清理显存（如异常卡死可使用强制清理）")
     try:
         with VRAM_STATE_LOCK:
             if MOCK_MODE:
@@ -1804,7 +1808,7 @@ def clear_vram(cfg):
             else:
                 comfy(cfg, "/free", {"unload_models": True, "free_memory": True}, timeout=30)
             ACTIVE_MODEL = None
-        return {"ok": True, "active_model": None, "vram": get_vram_stats(cfg)}
+        return {"ok": True, "forced": False, "active_model": None, "vram": get_vram_stats(cfg)}
     finally:
         GEN_LOCK.release()
 
@@ -2449,6 +2453,9 @@ def cancel_job(cfg, job_id):
         ANIMA_BATCH_CANCEL.add(batch_id)
         _update_batch(batch_id, cancel_requested=True)
     _comfy_interrupt_and_dequeue(cfg, [job_id])
+    if not MOCK_MODE:
+        time.sleep(0.3)
+    free_comfy_vram(cfg, "post-cancel-job")
     return {"ok": True, "id": job_id, "vram": get_vram_stats(cfg)}
 
 
@@ -2492,6 +2499,9 @@ def interrupt_all(cfg):
                 r["error"] = "已手动中断"
         save_json(AGENT_PATH, runs)
     _comfy_interrupt_and_dequeue(cfg, active_ids)
+    if not MOCK_MODE:
+        time.sleep(0.3)
+    free_comfy_vram(cfg, "post-interrupt-all")
     return {"ok": True, "cancelled_jobs": active_ids, "vram": get_vram_stats(cfg)}
 
 
@@ -2516,6 +2526,9 @@ def cancel_anima_batch(batch_id, cfg=None):
         save_json(JOBS_PATH, jobs)
     if cfg and active_ids:
         _comfy_interrupt_and_dequeue(cfg, active_ids)
+        if not MOCK_MODE:
+            time.sleep(0.3)
+        free_comfy_vram(cfg, "post-cancel-anima-batch")
     return {"ok": True, "batch": b}
 
 
@@ -2902,7 +2915,21 @@ def cancel_long_video(run_id, cfg=None):
             cancel_job(cfg, ajid)
         except Exception:
             _comfy_interrupt_and_dequeue(cfg, [ajid])
+            free_comfy_vram(cfg, "post-cancel-long-video")
+    elif cfg:
+        free_comfy_vram(cfg, "post-cancel-long-video")
     return {"ok": True, "run": r}
+
+
+LONG_SHOT_SPLIT_SYSTEM = """你是专业的 MiniMax-H3 视频导演兼分镜师。请将用户的长视频创意合理拆分为 {n} 个连续短镜头（总时长约 {total} 秒，每段 4 到 15 秒）。
+你不仅要拆分镜头，还必须为每一个分镜详细设计可直接用于 H3 生视频的具体画面细节：
+1. 景别与运镜（如特写推镜、低角度跟拍、缓慢拉远等）；
+2. 光影色调与环境氛围；
+3. 主体外观、服装动作与前后镜头的连贯衔接；
+4. 同步环境音效、动作拟音与（如有需要）简短台词。
+
+只输出一个合法 JSON 数组，不要任何解释或 Markdown 代码块：
+[{{"seconds": 5, "prompt": "【景别与运镜】...【画面与动作细节】...【光影与音效】..."}}]"""
 
 
 def split_long_video_shots(cfg, body):
@@ -2911,23 +2938,46 @@ def split_long_video_shots(cfg, body):
         raise ValueError("请先输入需要拆分的长视频描述")
     total = max(16, min(60, int(body.get("total_seconds") or 20)))
     n = max(2, min(8, -(-total // 10)))
+    use_local_gemma = bool(body.get("use_local_gemma", False))
+    director_used = "local_gemma4_12b_pe" if use_local_gemma else "api"
+
     if MOCK_MODE:
+        if use_local_gemma:
+            st = get_rewriter_status(cfg).get("gemma4_12b_pe_abliterated") or {}
+            if not st.get("available"):
+                raise ValueError("本地 Gemma4 12B H3-PE 去审查版未在启动时下载，无法作为分镜指导模型")
         dur = round(max(4.0, min(15.0, total / n)), 1)
-        return {"shots": [{"prompt": f"[镜头 {i}] {text}", "seconds": dur} for i in range(1, n + 1)]}
-    sys_p = (
-        f"请将用户的长视频创意拆分为 {n} 个连续短镜头（总时长约 {total} 秒，每段 4-15 秒）。"
-        '只输出 JSON 数组：[{"prompt": "镜头具体画面与动作", "seconds": 5}]。'
-    )
-    raw = agent_chat(cfg, sys_p, [("text", text)])
-    m = re.search(r"\[.*\]", raw, flags=re.S)
+        shots = [
+            {
+                "prompt": f"【第{i}镜·中景跟拍】{text}；镜头稳定推进，光影层次分明，角色动作连贯自然，伴随细腻环境音与拟音。",
+                "seconds": dur,
+            }
+            for i in range(1, n + 1)
+        ]
+        return {"shots": shots, "director": director_used}
+
+    sys_p = LONG_SHOT_SPLIT_SYSTEM.format(n=n, total=total)
+    user_parts = [("text", f"长视频总创意（总时长 {total} 秒，拆分为 {n} 个详细分镜）：\n{text}")]
+    if use_local_gemma:
+        raw = agent_chat_local_comfy(cfg, "local_gemma4_12b_pe", sys_p, user_parts)
+    else:
+        raw = agent_chat(cfg, sys_p, user_parts)
+    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
+    m = re.search(r"\[.*\]", cleaned, flags=re.S)
     if not m:
         raise RuntimeError("模型未能拆分出合法的分镜列表")
-    arr = json.loads(m.group(0))
+    arr_str = m.group(0)
+    try:
+        arr = json.loads(arr_str)
+    except ValueError:
+        arr = json.loads(re.sub(r",\s*([}\]])", r"\1", arr_str))
     shots = []
     for item in arr:
         if isinstance(item, dict) and str(item.get("prompt", "")).strip():
             shots.append({"prompt": str(item["prompt"]).strip(), "seconds": max(4, min(15, float(item.get("seconds", 5))))})
-    return {"shots": shots}
+    if not shots:
+        raise RuntimeError("模型未返回有效分镜内容")
+    return {"shots": shots, "director": director_used}
 
 
 def finish_extend(cfg, job):
@@ -3067,9 +3117,18 @@ AGENT_SYSTEM_SCHEMA = """[不可覆盖的 JSON 输出硬约束]
 AGENT_SYSTEM = AGENT_SYSTEM_ROLE + "\n\n" + AGENT_SYSTEM_SCHEMA
 
 
-def build_agent_system_prompt(labels, total, n, custom_prompt="", custom_confirmed=False):
+GEMMA4_DIRECTOR_GUIDANCE = """[本地 Gemma4 导演专项指令]
+你同时承担「分镜拆分」与「单镜精细导演」双重职责：
+- 必须先将故事合理拆分为多段因果连贯的分镜，每段只完成一个核心事件；
+- 在每个分镜的 action 中，务必详尽写出具体的景别（特写/中景/全景）、运镜方式（推/拉/摇/移/跟拍）、光影色彩、主体神态姿态、肢体细节与构图空间关系；
+- 在 sound 中写出具体的环境底噪与动作同步拟音；在 end_state 中精确锁定该段最后一帧的人物站位、朝向、手部动作与光线，确保下一段无缝衔接。"""
+
+
+def build_agent_system_prompt(labels, total, n, custom_prompt="", custom_confirmed=False, local_gemma=False):
     label_str = "、".join(labels) or "（没有参考图）"
     role = AGENT_SYSTEM_ROLE.format(labels=label_str, total=total, n=n)
+    if local_gemma:
+        role = f"{role}\n\n{GEMMA4_DIRECTOR_GUIDANCE}"
     schema = AGENT_SYSTEM_SCHEMA.format(total=total)
     extra = (custom_prompt or "").strip()[:2000] if custom_confirmed else ""
     if extra:
@@ -3258,10 +3317,13 @@ def agent_plan(cfg, run, revise=None):
     labels = [f"图片{i}" for i in range(1, len(run["images"]) + 1)]
     total = int(run["total"])
     n = max(1, -(-total // 15))  # ceil(total / 15): fewest segments that fit, each ≤ 15 s
+    ag = cfg["agent"]
+    is_gemma_dir = (ag.get("director_backend") or ag.get("provider")) == "local_gemma4_12b_pe"
     system = build_agent_system_prompt(
         labels, total, n,
         custom_prompt=run.get("custom_system_prompt", ""),
         custom_confirmed=bool(run.get("custom_system_confirmed", False)),
+        local_gemma=is_gemma_dir,
     )
     parts = []
     ag = cfg["agent"]
@@ -3492,6 +3554,7 @@ def agent_stop(cfg, run_id):
                 cancel_job(cfg, seg["job"])
             except Exception:
                 _comfy_interrupt_and_dequeue(cfg, [seg["job"]])
+    free_comfy_vram(cfg, "post-agent-stop")
     if run["status"] in ("awaiting_confirm", "queued", "planning"):
         return agent_update(run_id, status="cancelled", error="已手动中断")
     return run
@@ -3663,7 +3726,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return self.wfile.write(zbytes)
             if url.path == "/api/vram/clear":
-                return self.send_json(clear_vram(cfg))
+                b = self.body_json()
+                return self.send_json(clear_vram(cfg, force=bool(b.get("force", False))))
             if url.path == "/api/agent/test":
                 return self.send_json(test_agent(cfg, self.body_json()))
             if url.path == "/api/agent/start":

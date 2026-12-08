@@ -183,6 +183,16 @@
           <input id="seed" type="number" placeholder="随机">
         </div>
       </div>
+      <details id="agentCustomSysBox" class="rewrite-box" data-only="agent" style="margin-top:10px">
+        <summary>
+          <span>⚙ 高级系统指令附加（实验性）</span>
+          <span class="open-hint">默认关闭 · 需风险确认</span>
+        </summary>
+        <div style="padding:12px; display:flex; flex-direction:column; gap:8px;">
+          <label class="switch"><input id="agentCustomSysToggle" type="checkbox"><span></span> 启用自定义系统指令附加（仅追加创作风格，不覆盖 JSON 契约）</label>
+          <textarea id="agentCustomSysPrompt" rows="4" maxlength="2000" disabled placeholder="勾选上方开关并完成风险确认后解锁（最多 2000 字符）"></textarea>
+        </div>
+      </details>
     </div>
 
     <!-- 🎨 Anima 生图 -->
@@ -418,6 +428,26 @@
     <img id="detailImg" src="" alt="">
     <div id="detailMeta" class="detail-meta"></div>
     <div class="detail-actions" id="detailActions"></div>
+  </div>
+</dialog>
+
+<dialog id="agentRiskModal" class="detail-dialog">
+  <div class="detail-head">
+    <h3>⚠️ 高级系统指令风险确认</h3>
+    <button type="button" id="btnAgentRiskClose" class="pill small">✕</button>
+  </div>
+  <div class="detail-body">
+    <div class="notice-banner" style="background:rgba(248,81,73,0.12);border-color:rgba(248,81,73,0.45);color:#ffb4b0;">
+      修改或附加系统提示词可能触发上游 API（如 DeepSeek、Gemini 等）的内容安全审查拦截、接口限流或账号封禁风险。<br>
+      生成内容的合规性与版权责任均由使用者自行承担。若触发安全拦截，本次规划将立即中止。
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+      <input id="agentRiskAgree" type="checkbox"> 我已阅读并了解上述风险，自愿承担合规与使用责任
+    </label>
+    <div class="dialog-actions">
+      <button type="button" id="btnAgentRiskCancel" class="pill">取消</button>
+      <button type="button" id="btnAgentRiskConfirm" class="pill blue" disabled>确认并解锁输入框</button>
+    </div>
   </div>
 </dialog>
 

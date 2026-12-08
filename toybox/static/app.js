@@ -37,7 +37,7 @@ const state = {
   library: [], folders: [], folder: null, tray: [], libKind: "all", mode: "ref", first: null, last: null,
   aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
   subTabs: { main: "basic", anima: "basic" }, libCollapsed: false,
-  galSelected: new Set(), galCols: 2, activeAnimaBatch: null,
+  galSelected: new Set(), galCols: 2, activeAnimaBatch: null, agentCustomConfirmed: false,
   config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
 };
 
@@ -748,11 +748,14 @@ async function startAgent() {
   if (!prompt) throw new Error("请写一句你想要的短片");
   const images = state.tray.filter(t => assetById(t.id)?.kind === "image").map(t => t.id);
   // the planner sees 图片1..N in tray order, so "@图片2" in the instruction already means the right picture
+  const customOn = !!($("#agentCustomSysToggle")?.checked && state.agentCustomConfirmed);
   await api("api/agent/start", {
     instruction: prompt, images, total: +$("#agentSeconds").value, aspect: state.aspect,
     resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value,
     anime_style: !!$("#animeStyleToggle")?.checked,
     anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
+    custom_system_confirmed: customOn,
+    custom_system_prompt: customOn ? ($("#agentCustomSysPrompt")?.value || "").slice(0, 2000) : "",
   });
   toast("开始规划短片 🤖");
   loadRuns();
@@ -1519,6 +1522,30 @@ function bind() {
   $("#btnRewrite").addEventListener("click", () => doRewrite().catch(e => toast(e.message, true)));
   $("#btnGenerate").addEventListener("click", doGenerate);
   $("#btnAgent").addEventListener("click", () => startAgent().catch(e => toast(e.message, true)));
+  $("#agentCustomSysToggle")?.addEventListener("change", e => {
+    if (e.target.checked && !state.agentCustomConfirmed) {
+      e.target.checked = false;
+      $("#agentRiskAgree").checked = false;
+      $("#btnAgentRiskConfirm").disabled = true;
+      $("#agentRiskModal").showModal();
+      return;
+    }
+    $("#agentCustomSysPrompt").disabled = !e.target.checked;
+  });
+  $("#agentRiskAgree")?.addEventListener("change", e => ($("#btnAgentRiskConfirm").disabled = !e.target.checked));
+  $("#btnAgentRiskConfirm")?.addEventListener("click", () => {
+    state.agentCustomConfirmed = true;
+    $("#agentCustomSysToggle").checked = true;
+    $("#agentCustomSysPrompt").disabled = false;
+    $("#agentRiskModal").close();
+  });
+  for (const id of ["#btnAgentRiskCancel", "#btnAgentRiskClose"]) {
+    $(id)?.addEventListener("click", () => {
+      $("#agentCustomSysToggle").checked = false;
+      $("#agentCustomSysPrompt").disabled = true;
+      $("#agentRiskModal").close();
+    });
+  }
   $("#agentSeconds").addEventListener("input", e => ($("#agentSecondsVal").textContent = e.target.value));
   $("#agentPanel").addEventListener("click", e => {
     const run = e.target.closest(".run")?.dataset.id;

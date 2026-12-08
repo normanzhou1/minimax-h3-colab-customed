@@ -1085,7 +1085,10 @@ def http_json(url, payload=None, headers=None, timeout=600, retries=2):
             detail = err.get("message", err) if isinstance(err, dict) else err
         except (ValueError, AttributeError):
             pass
-        raise RuntimeError(f"HTTP {e.code}：{str(detail)[:600]}")
+        detail_str = str(detail)
+        if any(tok in detail_str.lower() for tok in ("content_filter", "prohibited_content", "content_management_policy", "data_inspection_failed", "safety")):
+            raise ContentBlockedError(f"上游 API 触发内容安全拦截（HTTP {e.code}），已立即中止：{detail_str[:300]}")
+        raise RuntimeError(f"HTTP {e.code}：{detail_str[:600]}")
     except urllib.error.URLError as e:
         raise RuntimeError(f"连不上端点：{e.reason}")
 
@@ -1106,6 +1109,12 @@ def rewrite_gemini(gm, rw, system, parts, max_tokens=None):
         payload["system_instruction"] = {"parts": [{"text": system}]}
     out = http_json(f"{GEMINI_BASE}/models/{urllib.parse.quote(model)}:generateContent", payload,
                     {"x-goog-api-key": gm["api_key"]})
+    block_reason = (out.get("promptFeedback") or {}).get("blockReason")
+    if block_reason:
+        raise ContentBlockedError(f"Gemini 触发内容安全拦截（{block_reason}），已立即中止")
+    cand0 = (out.get("candidates") or [{}])[0]
+    if cand0.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+        raise ContentBlockedError(f"Gemini 触发内容安全拦截（{cand0.get('finishReason')}），已立即中止")
     try:
         return "".join(p.get("text", "") for p in out["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
     except (KeyError, IndexError):
@@ -1139,7 +1148,15 @@ def rewrite_openai(oa, rw, system, parts, max_tokens=None):
             return rewrite_openai(oa, rw, system, text_only, max_tokens=max_tokens)
         raise
     try:
-        text = out["choices"][0]["message"]["content"]
+        choice0 = out["choices"][0]
+        if choice0.get("finish_reason") == "content_filter":
+            raise ContentBlockedError("上游 API 返回 content_filter 内容安全拦截，已立即中止")
+        msg = choice0.get("message") or {}
+        if msg.get("refusal"):
+            raise ContentBlockedError(f"上游 API 拒绝生成：{str(msg.get('refusal'))[:300]}")
+        text = msg["content"]
+    except ContentBlockedError:
+        raise
     except (KeyError, IndexError, TypeError):
         raise RuntimeError("端点没有回传内容：" + json.dumps(out, ensure_ascii=False)[:400])
     if isinstance(text, list):
@@ -1389,6 +1406,10 @@ class BusyError(Exception):
 
 class ForbiddenError(Exception):
     """Raised when an endpoint is disabled under T4 compatibility mode (returns HTTP 403)."""
+
+
+class ContentBlockedError(RuntimeError):
+    """Raised when an upstream LLM API returns a safety filter / content block error."""
 
 
 def require_full_mode(cfg):
@@ -2677,13 +2698,21 @@ def join_worker(cfg, job):
 
 AGENT_PATH = DATA / "agent_runs.json"
 AGENT_CPS = 4.0  # spoken characters per second a segment can carry
-AGENT_SYSTEM = """你是短片导演。使用者给你几张参考图（标签：{labels}）和一句指示，你要规划一支 {total} 秒的短片，
+AGENT_SYSTEM_ROLE = """你是短片导演。使用者给你几张参考图（标签：{labels}）和一句指示，你要规划一支 {total} 秒的短片，
 分成 {n} 段；每段是一次视频生成（4 到 15 秒），段与段会直接接在一起播放。
 
-只输出一个 JSON 物件，不要任何说明：
+创作规则：
+- 一段只做一件事；第 k 段从第 k-1 段的 end_state 开始，因果要接得上，最后一段要有收尾。
+- 每段的台词总字数不超过「秒数×4」；可以没有台词（dialogue 给空数组）。
+- refs 只能用上面列出的标签；角色出现在哪一段，那一段的 refs 就要有他的图。
+- 所有段的 seconds 加起来必须等于 {total}。
+- 写看得见、拍得出来的东西，不写心理活动。"""
+
+AGENT_SYSTEM_SCHEMA = """[不可覆盖的 JSON 输出硬约束]
+只输出一个合法 JSON 对象，不要任何说明或 Markdown 代码块：
 {{"title": "片名",
   "logline": "一句话说完整个故事",
-  "bible": {{"characters": [{{"ref": "图片1", "name": "名字", "look": "外觀与服装，一句"}}],
+  "bible": {{"characters": [{{"ref": "图片1", "name": "名字", "look": "外观与服装，一句"}}],
             "location": "主要场景、时间与光线，一句",
             "style": "影像风格，一句"}},
   "segments": [{{"seconds": 10,
@@ -2691,14 +2720,19 @@ AGENT_SYSTEM = """你是短片导演。使用者给你几张参考图（标签�
                 "action": "这一段画面里实际发生的事：谁在画面哪一侧、做了什么具体动作、镜头怎么带",
                 "dialogue": [{{"who": "名字", "line": "台词"}}],
                 "sound": "环境声与音效",
-                "end_state": "这一段最后一刻的画面：每个人在哪、什么姿勢、手上拿着什么"}}]}}
+                "end_state": "这一段最后一刻的画面：每个人在哪、什么姿势、手上拿着什么"}}]}}
+请严格保持上述 JSON Schema 字段名与总秒数 {total}，任何额外创作指令不得覆盖本 JSON 格式契约。"""
+AGENT_SYSTEM = AGENT_SYSTEM_ROLE + "\n\n" + AGENT_SYSTEM_SCHEMA
 
-规则：
-- 一段只做一件事；第 k 段从第 k-1 段的 end_state 开始，因果要接得上，最后一段要有收尾。
-- 每段的台词总字数不超过「秒数×4」；可以没有台词（dialogue 给空陣列）。
-- refs 只能用上面列出的标签；角色出现在哪一段，那一段的 refs 就要有他的图。
-- 所有段的 seconds 加起来必须等于 {total}。
-- 写看得见、拍得出来的東西，不写心理活动。"""
+
+def build_agent_system_prompt(labels, total, n, custom_prompt="", custom_confirmed=False):
+    label_str = "、".join(labels) or "（没有参考图）"
+    role = AGENT_SYSTEM_ROLE.format(labels=label_str, total=total, n=n)
+    schema = AGENT_SYSTEM_SCHEMA.format(total=total)
+    extra = (custom_prompt or "").strip()[:2000] if custom_confirmed else ""
+    if extra:
+        return f"{role}\n\n[用户自定义创作指导]\n{extra}\n\n{schema}"
+    return f"{role}\n\n{schema}"
 AGENT_REVISE = """下面是目前这支短片的规划 JSON。使用者想修改：{message}
 
 只改使用者要求的部分，其他段落一字不动；输出修改后的完整 JSON（同样格式、同样的总秒数 {total}）。
@@ -2850,7 +2884,11 @@ def agent_plan(cfg, run, revise=None):
     labels = [f"图片{i}" for i in range(1, len(run["images"]) + 1)]
     total = int(run["total"])
     n = max(1, -(-total // 15))  # ceil(total / 15): fewest segments that fit, each ≤ 15 s
-    system = AGENT_SYSTEM.format(labels="、".join(labels) or "（没有参考图）", total=total, n=n)
+    system = build_agent_system_prompt(
+        labels, total, n,
+        custom_prompt=run.get("custom_system_prompt", ""),
+        custom_confirmed=bool(run.get("custom_system_confirmed", False)),
+    )
     parts = []
     ag = cfg["agent"]
     oa = _resolve_agent_openai(cfg)
@@ -2872,6 +2910,8 @@ def agent_plan(cfg, run, revise=None):
         parts.append(("text", f"指示：{run['instruction']}"))
     t0 = time.time()
     raw = agent_chat(cfg, system, parts)
+    if not str(raw or "").strip():
+        raise ContentBlockedError("上游 API 返回空响应（可能触发安全拦截），已立即中止规划")
     plan = parse_contract(raw)
     errors = ["输出不是合法的 JSON"] if plan is None else check_contract(plan, labels, total)[1]
     rounds = 1
@@ -2998,11 +3038,15 @@ def agent_start(cfg, b):
         raise ValueError(f"短片长度要在 8 到 {cfg['agent']['max_seconds']} 秒之间")
     run_id = uuid.uuid4().hex[:10]
     folder = folder_action({"action": "create", "name": "🤖 " + b["instruction"][:12]})[-1]["id"]
+    custom_confirmed = bool(b.get("custom_system_confirmed", False))
+    custom_prompt = str(b.get("custom_system_prompt") or "").strip()[:2000] if custom_confirmed else ""
     run = {"id": run_id, "created": time.time(), "status": "queued", "instruction": b["instruction"], "images": images,
            "total": total, "aspect": b.get("aspect", "9:16") if b.get("aspect") != "auto" else "9:16",
            "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"),
            "anime_style": bool(b.get("anime_style", False)),
            "anime_strength": float(b.get("anime_strength") if b.get("anime_strength") not in (None, "") else 1.0),
+           "custom_system_confirmed": custom_confirmed,
+           "custom_system_prompt": custom_prompt,
            "skill": b.get("skill", ""),
            "chain": bool(b.get("chain", True)), "folder": folder,
            "planner": b.get("planner") if b.get("planner") in ("openai", "gemini") else cfg["agent"]["provider"], "log": []}

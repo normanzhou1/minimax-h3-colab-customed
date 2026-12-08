@@ -22,9 +22,19 @@ const REF_HINT = {
 // tray-using modes that only take pictures
 const PICTURE_TRAY = new Set(["image", "agent"]);
 
+const UI_PREFS_KEY = "h3toybox_ui_prefs";
+function loadUiPrefs() {
+  try { return JSON.parse(localStorage.getItem(UI_PREFS_KEY) || "{}"); } catch (e) { return {}; }
+}
+function saveUiPrefs(patch) {
+  const cur = Object.assign(loadUiPrefs(), patch);
+  try { localStorage.setItem(UI_PREFS_KEY, JSON.stringify(cur)); } catch (e) {}
+}
+
 const state = {
   library: [], folders: [], folder: null, tray: [], libKind: "all", mode: "ref", first: null, last: null,
   aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
+  subTabs: { main: "basic", anima: "basic" }, libCollapsed: false,
   config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
 };
 
@@ -237,17 +247,33 @@ function renderSlots() {
   markStale();
 }
 
-// ------------------------------------------------------------ modes
+// ------------------------------------------------------------ modes & sub-tabs
+function setSubTab(scope, tab) {
+  state.subTabs[scope] = tab;
+  saveUiPrefs({ subTabs: state.subTabs });
+  if (scope === "main") {
+    for (const b of $("#mainSubTabs").children) b.classList.toggle("active", b.dataset.sub === tab);
+    $("#mainBasicPane").hidden = tab !== "basic";
+    $("#mainAdvPane").hidden = tab !== "adv";
+  } else if (scope === "anima") {
+    for (const b of $("#animaSubTabs").children) b.classList.toggle("active", b.dataset.animaSub === tab);
+    $("#animaBasicPane").hidden = tab !== "basic";
+    $("#animaAdvPane").hidden = tab !== "adv";
+  }
+}
+
 function setTop(top) {
-  if (state.config?.t4_compat && top !== "anima") {
+  if (state.config?.t4_compat && (top === "video" || top === "agent")) {
     return toast("T4 兼容模式下仅支持 Anima 生图", true);
   }
   state.top = top;
+  saveUiPrefs({ top });
   for (const b of $("#topTabs").children) b.classList.toggle("active", b.dataset.top === top);
   setMode(top === "video" ? state.videoMode : top);
   if (top === "agent") loadRuns();
   if (top === "projects") loadProjectGrid();
   if (top === "anima") loadLoras();
+  if (top === "settings") openSettings();
 }
 
 // ---------------------------------------------------------------- 📁 项目 (CreativeBox: DramaBox lives at ../project/)
@@ -277,26 +303,32 @@ function setMode(mode) {
   state.mode = mode;
   const isProjects = mode === "projects";
   const isAnima = mode === "anima";
-  if (!PICTURE_TRAY.has(mode) && !isProjects && !isAnima) state.videoMode = mode;
+  const isSettings = mode === "settings";
+  if (!isProjects && !isAnima && !isSettings && mode !== "agent") state.videoMode = mode;
   const isImage = mode === "image", isAgent = mode === "agent";
-  const group = isImage ? "image" : isAgent ? "agent" : isProjects ? "projects" : isAnima ? "anima" : "video";
+  const group = isImage ? "image" : isAgent ? "agent" : isProjects ? "projects" : isAnima ? "anima" : isSettings ? "settings" : "video";
+  const showMain = group === "video" || group === "image" || group === "agent";
   $("#animaPane").hidden = !isAnima;
+  $("#settingsPane").hidden = !isSettings;
   $("#projPane").hidden = !isProjects;
   $("#projRow").hidden = !isProjects;
-  document.querySelector(".editor-wrap").hidden = isAnima || isProjects;
-  document.querySelector(".options").hidden = isProjects || isAnima;
-  for (const b of $("#modeTabs").children) b.classList.toggle("active", b.dataset.mode === mode);
-  $("#modeTabs").hidden = group !== "video";
-  for (const el of document.querySelectorAll(".opt[data-only]")) el.hidden = !el.dataset.only.split(" ").includes(group);
+  $("#mainSubTabs").hidden = !showMain;
+  $("#mainBasicPane").hidden = !(showMain || isProjects) || (showMain && state.subTabs.main !== "basic");
+  $("#mainAdvPane").hidden = !showMain || state.subTabs.main !== "adv";
   $("#refArea").hidden = !(mode === "ref" || PICTURE_TRAY.has(mode));
+  $("#framesArea").hidden = mode !== "frames";
+  $(".editor-wrap").hidden = isAnima || isProjects || isSettings;
+  $("#basicOpts").hidden = isProjects || isAnima || isSettings;
+  for (const b of $("#modeTabs").children) b.classList.toggle("active", b.dataset.mode === mode);
+  $("#modeTabs").hidden = !(group === "video" || group === "image");
+  for (const el of document.querySelectorAll(".opt[data-only]")) el.hidden = !el.dataset.only.split(" ").includes(group);
   $("#refHint").innerHTML = REF_HINT[PICTURE_TRAY.has(mode) ? mode : "ref"];
-  $("#rewriteRow").hidden = isAgent || isProjects || isAnima;
+  $("#rewriteRow").hidden = isAgent || isProjects || isAnima || isSettings;
   $("#agentRow").hidden = !isAgent;
   $("#agentPanel").hidden = !isAgent;
-  $("#rewriteBox").hidden = isAgent || isAnima || isProjects || !$("#rewriteText").value;
-  $("#framesArea").hidden = mode !== "frames";
+  $("#rewriteBox").hidden = isAgent || isAnima || isProjects || isSettings || !$("#rewriteText").value;
   if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成图片" : "🎬 生成视频";
-  if (state.config && !isAnima) checkRewriter();
+  if (state.config && !isAnima && !isSettings) checkRewriter();
   $("#prompt").placeholder = PLACEHOLDER[mode] || "";
   $("#extendNote").hidden = !(mode === "ref" && state.tray.some(t => t.extend));
   renderLibrary();
@@ -554,7 +586,10 @@ async function loadJobs() {
     }
   }
   renderJobs();
-  schedulePoll(jobs.some(j => ["queued", "running", "joining"].includes(j.status)));
+  const activeJobs = jobs.filter(j => ["queued", "running", "joining"].includes(j.status));
+  const qb = $("#queueBadge");
+  if (qb) qb.textContent = `队列 ${activeJobs.length}`;
+  schedulePoll(activeJobs.length > 0);
 }
 
 function renderJobs() {
@@ -603,7 +638,7 @@ function schedulePoll(active) {
 }
 
 function reuseJob(job) {
-  if (job.mode === "image") { state.imageSize = job.image_size || state.imageSize; setTop("image"); }
+  if (job.mode === "image") { state.imageSize = job.image_size || state.imageSize; state.videoMode = "image"; setTop("video"); }
   else { state.videoMode = job.mode || "ref"; setTop("video"); }
   $("#prompt").value = job.prompt;
   state.tray = (job.tray || []).filter(t => assetById(t.id));
@@ -713,7 +748,9 @@ async function loadConfig() {
 function applyT4Compat() {
   const t4 = !!state.config?.t4_compat;
   $("#t4Badge").hidden = !t4;
-  for (const name of ["image", "video", "agent"]) {
+  const tierEl = $("#gpuTierBadge");
+  if (tierEl) tierEl.textContent = (state.config?.gpu_tier || (t4 ? "t4" : "l4")).toUpperCase();
+  for (const name of ["video", "agent"]) {
     const btn = document.querySelector(`#topTabs [data-top="${name}"]`);
     if (btn) {
       btn.disabled = t4;
@@ -722,7 +759,7 @@ function applyT4Compat() {
   }
   const toH3 = $("#btnAnimaToH3");
   if (toH3) toH3.hidden = t4;
-  if (t4 && state.top !== "anima") setTop("anima");
+  if (t4 && (state.top === "video" || state.top === "agent")) setTop("anima");
 }
 
 // The rewriter is optional (Colab can skip its 7 GB download): without it, the switch turns off.
@@ -799,8 +836,7 @@ async function openSettings() {
   $("#cfgUrl").value = c.comfy_url;
   $("#cfgLoras").innerHTML = lora_nodes.map(l => `
     <div class="lora-row"><span class="lname" title="${esc(l.name)}">${esc(l.name)} <span class="hint">×${(+l.strength).toFixed(2)}</span></span>
-      <select data-lora="${l.id}"><option value="drama">文戏（常駐）</option><option value="action" ${c.loras.action.includes(l.id) ? "selected" : ""}>动作</option></select></div>`).join("");
-  $("#settings").showModal();
+      <select data-lora="${l.id}"><option value="drama">文戏（常驻）</option><option value="action" ${c.loras.action.includes(l.id) ? "selected" : ""}>动作</option></select></div>`).join("");
 }
 
 function keyValue(el) { return el.dataset.clear ? "__CLEAR__" : el.value.trim(); }
@@ -888,6 +924,10 @@ async function loadVram() {
     bar.className = pct >= 88 ? "crit" : pct >= 70 ? "warn" : "";
     const tag = v.active_model ? ` · ${v.active_model}` : "";
     $("#vramText").textContent = `${v.used_gb}/${v.total_gb} GB${tag}`;
+    const qb = $("#queueBadge");
+    if (qb && v.queue_count != null) qb.textContent = `队列 ${v.queue_count}`;
+    const tierEl = $("#gpuTierBadge");
+    if (tierEl && v.gpu_tier) tierEl.textContent = String(v.gpu_tier).toUpperCase();
   } catch (e) {
     $("#vramText").textContent = "-- / -- GB";
   }
@@ -999,13 +1039,20 @@ function bind() {
 
   // settings: provider tabs, verify, clear stored keys, fast-mode hint
   $("#cfgProvider").addEventListener("change", e => showProvider(e.target.value));
-  $("#settings").addEventListener("click", e => {
+  $("#settingsPane").addEventListener("click", e => {
     if (e.target.dataset.verify) verifyProvider(e.target.dataset.verify);
     const k = e.target.dataset.clearKey;
     if (k) {
       const el = $(k === "gemini" ? "#cfgGemKey" : k === "agent_openai" ? "#cfgAgentKey" : "#cfgOaKey");
       el.value = ""; el.dataset.clear = "1"; el.placeholder = "保存后会删除已存的密钥";
     }
+  });
+  $("#mainSubTabs").addEventListener("click", e => { const b = e.target.closest("[data-sub]"); if (b) setSubTab("main", b.dataset.sub); });
+  $("#animaSubTabs").addEventListener("click", e => { const b = e.target.closest("[data-anima-sub]"); if (b) setSubTab("anima", b.dataset.animaSub); });
+  $("#btnToggleLib").addEventListener("click", () => {
+    state.libCollapsed = !state.libCollapsed;
+    $("#mainLayout").classList.toggle("lib-collapsed", state.libCollapsed);
+    saveUiPrefs({ libCollapsed: state.libCollapsed });
   });
   for (const id of ["#cfgGemKey", "#cfgOaKey", "#cfgAgentKey"]) $(id).addEventListener("input", e => (e.target.dataset.clear = ""));
   $("#btnVerifyAgent").addEventListener("click", verifyAgent);
@@ -1150,19 +1197,31 @@ function bind() {
     } catch (err) { toast(err.message, true); }
   });
 
-  $("#openSettings").addEventListener("click", openSettings);
-  $("#saveSettings").addEventListener("click", e => { e.preventDefault(); saveSettings().then(() => $("#settings").close()).catch(err => toast(err.message, true)); });
+  $("#saveSettings").addEventListener("click", e => { e.preventDefault(); saveSettings().catch(err => toast(err.message, true)); });
 }
 
 (async function init() {
+  const prefs = loadUiPrefs();
+  if (prefs.subTabs) state.subTabs = Object.assign(state.subTabs, prefs.subTabs);
+  if (typeof prefs.libCollapsed === "boolean") {
+    state.libCollapsed = prefs.libCollapsed;
+    $("#mainLayout").classList.toggle("lib-collapsed", state.libCollapsed);
+  }
+  setSubTab("main", state.subTabs.main || "basic");
+  setSubTab("anima", state.subTabs.anima || "basic");
   bind();
   setMode("ref");
   document.querySelector(".proj-tab").hidden = !IN_CREATIVEBOX;
-  if (IN_CREATIVEBOX && location.hash === "#projects") setTop("projects");
   try {
     await loadConfig();
     await loadLibrary();
   } catch (e) { toast(e.message, true); }
+  if (IN_CREATIVEBOX && location.hash === "#projects") setTop("projects");
+  else if (prefs.top && ["anima", "video", "agent", "settings"].includes(prefs.top)) {
+    if (!(state.config?.t4_compat && (prefs.top === "video" || prefs.top === "agent"))) {
+      setTop(prefs.top);
+    }
+  }
   loadJobs();
   checkComfy();
   loadVram();

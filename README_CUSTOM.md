@@ -4,6 +4,10 @@
 
 本分支基于 `dseditor/minimax-h3-colab` 仓库，仅针对 **Toybox** 模块进行二次开发，适配 **Google Colab Pro (NVIDIA L4 24GB)** 与本地 `--mock` 调试环境。
 
+6. **暗色调简约风重构与双层选项卡架构**
+   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
+   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
+
 ---
 
 ## 新增功能总览
@@ -29,6 +33,10 @@
    - `⚙ 设置` 新增 **🤖 短片 Agent（OpenAI 兼容 / DeepSeek）** 独立配置与连通性测试，API 密钥保存在隔离的 `secrets.json`。
    - 针对 DeepSeek 纯文本模型默认关闭图片传输，并自动剔除推理模型（如 `deepseek-reasoner`）的 `<think>` 标签。
 
+6. **暗色调简约风重构与双层选项卡架构**
+   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
+   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
+
 ---
 
 ## Colab 启动步骤
@@ -47,6 +55,10 @@
      - API 密钥：填入你的 DeepSeek Key
      - 模型名称：`deepseek-chat`（或 `deepseek-reasoner`）
      - **发送参考图片**保持关闭 → 点击 `🔍 验证 Agent 连接` → 保存。
+
+6. **暗色调简约风重构与双层选项卡架构**
+   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
+   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
 
 ---
 
@@ -73,6 +85,10 @@ py toybox/server.py --mock --t4-compat --port 8190
 - `GET /api/loras` 返回模拟 LoRA 列表；
 - `GET /api/vram` 与 `POST /api/vram/clear` 模拟 L4 显存变化；
 - `POST /api/anima` 延迟 2 秒返回本地占位 PNG，并验证并发 `429` 互斥锁与 `?download=1` 直接下载。
+
+6. **暗色调简约风重构与双层选项卡架构**
+   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
+   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
 
 ---
 

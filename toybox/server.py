@@ -1371,10 +1371,14 @@ def _make_mock_png(width=256, height=256):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
 
 
-def has_active_job():
+def active_job_count():
     with lock:
         jobs = load_json(JOBS_PATH, [])
-    return any(j.get("status") in ("queued", "running", "joining") for j in jobs)
+    return sum(1 for j in jobs if j.get("status") in ("queued", "running", "joining"))
+
+
+def has_active_job():
+    return active_job_count() > 0
 
 
 def is_generation_busy():
@@ -1405,8 +1409,10 @@ def ensure_model_vram(cfg, target_model):
 
 
 def get_vram_stats(cfg):
-    busy = is_generation_busy()
+    qcount = active_job_count()
+    busy = GEN_LOCK.locked() or (qcount > 0)
     t4 = is_t4_compat(cfg)
+    tier = "t4" if t4 else cfg.get("gpu_tier", "l4")
     if MOCK_MODE:
         total = 15.0 if t4 else round(float(MOCK_VRAM["total_gb"]), 2)
         used = round(float(MOCK_VRAM["used_gb"]), 2)
@@ -1420,6 +1426,8 @@ def get_vram_stats(cfg):
             "percent": pct,
             "active_model": ACTIVE_MODEL,
             "busy": busy,
+            "queue_count": qcount,
+            "gpu_tier": tier,
             "t4_compat": t4,
             "mock": True,
         }
@@ -1427,7 +1435,8 @@ def get_vram_stats(cfg):
     devices = stats.get("devices") or []
     if not devices:
         return {"gpu": "Unknown GPU", "used_gb": 0.0, "total_gb": 0.0, "percent": 0.0,
-                "active_model": ACTIVE_MODEL, "busy": busy, "t4_compat": t4, "mock": False}
+                "active_model": ACTIVE_MODEL, "busy": busy, "queue_count": qcount,
+                "gpu_tier": tier, "t4_compat": t4, "mock": False}
     dev = devices[0]
     total_b = float(dev.get("vram_total") or 0)
     free_b = float(dev.get("vram_free") or 0)
@@ -1443,6 +1452,8 @@ def get_vram_stats(cfg):
         "percent": pct,
         "active_model": ACTIVE_MODEL,
         "busy": busy,
+        "queue_count": qcount,
+        "gpu_tier": tier,
         "t4_compat": t4,
         "mock": False,
     }
@@ -2466,7 +2477,9 @@ class Handler(BaseHTTPRequestHandler):
                          for k, v in wf.items() if v["class_type"] == "LoraLoaderModelOnly"]
                 stats = load_json(STATS_PATH, DEFAULT_STATS)
                 return self.send_json({"config": public_config(cfg), "skills": load_skills(cfg), "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
-                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE, "t4_compat": is_t4_compat(cfg)})
+                                       "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE, "t4_compat": is_t4_compat(cfg),
+                                       "gpu_tier": "t4" if is_t4_compat(cfg) else cfg.get("gpu_tier", "l4"),
+                                       "queue_count": active_job_count()})
             if url.path == "/api/models":
                 if MOCK_MODE:
                     return self.send_json([])

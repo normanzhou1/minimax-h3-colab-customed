@@ -416,6 +416,8 @@ function requestBody() {
     image_size: state.imageSize,
     first_id: state.mode === "frames" ? state.first : null, last_id: state.mode === "frames" ? state.last : null,
     seconds: +$("#seconds").value, aspect: state.aspect, resolution: state.resolution, intensity: state.intensity,
+    anime_style: !!$("#animeStyleToggle")?.checked,
+    anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
     skill: $("#skill").value, seed: $("#seed").value === "" ? null : +$("#seed").value, fast: $("#fastMode").checked,
   };
 }
@@ -689,6 +691,8 @@ async function startAgent() {
   await api("api/agent/start", {
     instruction: prompt, images, total: +$("#agentSeconds").value, aspect: state.aspect,
     resolution: state.resolution, intensity: state.intensity, planner: $("#agentPlanner").value,
+    anime_style: !!$("#animeStyleToggle")?.checked,
+    anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
   });
   toast("开始规划短片 🤖");
   loadRuns();
@@ -845,7 +849,8 @@ async function openSettings() {
   $("#cfgAgentReuseOa").checked = !!ag.use_rewriter_openai;
   $("#cfgAgentVision").checked = !!ag.supports_vision;
   $("#cfgUrl").value = c.comfy_url;
-  $("#cfgLoras").innerHTML = lora_nodes.map(l => `
+  const specialLoras = new Set([...(c.loras.style_anime || []), ...(c.loras.anti_burn || [])]);
+  $("#cfgLoras").innerHTML = lora_nodes.filter(l => !specialLoras.has(l.id)).map(l => `
     <div class="lora-row"><span class="lname" title="${esc(l.name)}">${esc(l.name)} <span class="hint">×${(+l.strength).toFixed(2)}</span></span>
       <select data-lora="${l.id}"><option value="drama">文戏（常驻）</option><option value="action" ${c.loras.action.includes(l.id) ? "selected" : ""}>动作</option></select></div>`).join("");
 }
@@ -909,7 +914,10 @@ async function saveSettings() {
   });
   c.comfy_url = $("#cfgUrl").value.trim();
   const sel = [...document.querySelectorAll("[data-lora]")];
-  c.loras = { drama: sel.filter(s => s.value === "drama").map(s => s.dataset.lora), action: sel.filter(s => s.value === "action").map(s => s.dataset.lora) };
+  c.loras = Object.assign(c.loras || {}, {
+    drama: sel.filter(s => s.value === "drama").map(s => s.dataset.lora),
+    action: sel.filter(s => s.value === "action").map(s => s.dataset.lora),
+  });
   await api("api/config", c);
   await loadConfig();
   toast("设置已保存");
@@ -1327,6 +1335,7 @@ function bind() {
     if (lastAnimaJob) imageToVideo(lastAnimaJob).catch(err => toast(err.message, true));
   });
   $("#fastMode").addEventListener("change", e => ($("#fastHint").textContent = e.target.checked ? "8 步" : "12 步"));
+  $("#animeStyleStrength")?.addEventListener("input", e => ($("#animeStyleVal").textContent = (+e.target.value).toFixed(1)));
 
   $("#projGrid").addEventListener("click", e => {
     const c = e.target.closest("[data-proj]");

@@ -41,6 +41,10 @@
    - 新增 `/api/anima/batch`、`/api/anima/batch/cancel`、`/api/anima/star`、`/api/anima/zip`，默认采用队列顺序出图防 T4 OOM（非 T4 模式支持 `batch_size` 1/2/4），支持同提示词随机/递增抽卡与多行提示词队列（1–50 张）。
    - 右侧画廊支持 2/3/4 列切换、实时流式上屏、停止剩余任务、星标收藏、点击查看 Seed/参数详情并复用、批量打包下载 ZIP（含 `.png` 与 `.json` 元数据），以及单图/多图一键发送到 H3 视频生成。
 
+9. **MiniMax H3 二次元画风特化 LoRA (`🎨 启用二次元画风`)**
+   - 完整模式自动下载 `adf99/H3_Ref2V_Anime_Slider_v1`（`H3_Ref2V_Anime_Slider_v1.safetensors`）至 `ComfyUI/models/loras/`，并在 `toybox/WF.json` 节点 `405` 以动态 `LoraLoaderModelOnly` 挂载（不合并进量化底模）。
+   - `DEFAULT_CONFIG["loras"]["style_anime"]` 与 `drama` / `action` 组完全解耦；在 `H3 视频生成` 与 `短片 Agent` 的 `高级参数` 中均可独立开关并调节 `-5.0 ~ +5.0` 强度（默认 `1.0`，关闭或 `0` 时自动绕过）。
+
 ---
 
 ## Colab 启动步骤

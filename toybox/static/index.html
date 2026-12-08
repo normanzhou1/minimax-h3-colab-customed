@@ -135,6 +135,14 @@
             <button data-v="off" class="active">关（文戏）</button><button data-v="low">低</button><button data-v="mid">中</button><button data-v="high">高</button>
           </div>
         </div>
+        <div class="opt" data-only="video agent">
+          <label>二次元画风特化 (Ref2VA LoRA)</label>
+          <label class="switch"><input id="animeStyleToggle" type="checkbox"><span></span> 🎨 启用二次元画风</label>
+        </div>
+        <div class="opt" data-only="video agent">
+          <label>画风强度 <b id="animeStyleVal">1.0</b> <small class="hint">(-5 ~ +5，0=跳过)</small></label>
+          <input id="animeStyleStrength" type="range" min="-5" max="5" step="0.1" value="1.0">
+        </div>
         <div class="opt" data-only="video">
           <label>导演 Skill</label>
           <select id="skill"><option value="">不使用</option></select>

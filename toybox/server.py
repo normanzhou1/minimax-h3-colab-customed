@@ -111,6 +111,7 @@ DEFAULT_CONFIG = {
     "loras": {
         "drama": ["53", "400", "404"],
         "action": ["342", "344", "343"],
+        "style_anime": ["405"],
     },
     "intensity_multipliers": {"low": 0.6, "mid": 1.0, "high": 1.3},
     # extension (H3 Motion Context): frames of the source tail pinned into the new clip
@@ -1333,6 +1334,17 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(node["inputs"]["strength_model"] * mult, 4)
+
+    anime_style = bool(req.get("anime_style", False))
+    anime_strength = float(req.get("anime_strength") if req.get("anime_strength") not in (None, "") else 1.0)
+    for node_id in cfg["loras"].get("style_anime", []):
+        node = wf.get(node_id)
+        if node is None:
+            continue
+        if not anime_style or anime_strength == 0:
+            bypass(wf, node_id)
+        else:
+            node["inputs"]["strength_model"] = round(anime_strength, 4)
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
@@ -2621,6 +2633,8 @@ def agent_worker(cfg, run_id, start=0, revise=None):
                 tray.append({"id": prev_asset, "use_audio": True, "extend": True})
             req = {"mode": "ref", "prompt": segment_prompt(plan, k), "tray": tray, "seconds": seg["seconds"],
                    "aspect": run["aspect"], "resolution": run["resolution"], "intensity": run.get("intensity", "off"),
+                   "anime_style": bool(run.get("anime_style", False)),
+                   "anime_strength": run.get("anime_strength", 1.0),
                    "skill": run.get("skill", ""), "fast": True, "seed": None}
             segs = agent_runs_get(run_id)["segments"]
             segs[k] = {"status": "rewriting", "prompt": req["prompt"]}
@@ -2659,7 +2673,10 @@ def agent_start(cfg, b):
     folder = folder_action({"action": "create", "name": "🤖 " + b["instruction"][:12]})[-1]["id"]
     run = {"id": run_id, "created": time.time(), "status": "queued", "instruction": b["instruction"], "images": images,
            "total": total, "aspect": b.get("aspect", "9:16") if b.get("aspect") != "auto" else "9:16",
-           "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"), "skill": b.get("skill", ""),
+           "resolution": b.get("resolution", "720P"), "intensity": b.get("intensity", "off"),
+           "anime_style": bool(b.get("anime_style", False)),
+           "anime_strength": float(b.get("anime_strength") if b.get("anime_strength") not in (None, "") else 1.0),
+           "skill": b.get("skill", ""),
            "chain": bool(b.get("chain", True)), "folder": folder,
            "planner": b.get("planner") if b.get("planner") in ("openai", "gemini") else cfg["agent"]["provider"], "log": []}
     with AGENT_LOCK:

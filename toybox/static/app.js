@@ -35,6 +35,7 @@ const state = {
   library: [], folders: [], folder: null, tray: [], libKind: "all", mode: "ref", first: null, last: null,
   aspect: "auto", resolution: "720P", intensity: "off", imageSize: "1.3K", top: "video", videoMode: "ref",
   subTabs: { main: "basic", anima: "basic" }, libCollapsed: false,
+  galSelected: new Set(), galCols: 2, activeAnimaBatch: null,
   config: null, rewriteSig: null, busy: false, jobs: [], seenStatus: {}, videoTab: {},
 };
 
@@ -586,10 +587,11 @@ async function loadJobs() {
     }
   }
   renderJobs();
+  renderAnimaGallery();
   const activeJobs = jobs.filter(j => ["queued", "running", "joining"].includes(j.status));
   const qb = $("#queueBadge");
   if (qb) qb.textContent = `队列 ${activeJobs.length}`;
-  schedulePoll(activeJobs.length > 0);
+  schedulePoll(activeJobs.length > 0 || state.activeAnimaBatch?.status === "running");
 }
 
 function renderJobs() {
@@ -759,6 +761,15 @@ function applyT4Compat() {
   }
   const toH3 = $("#btnAnimaToH3");
   if (toH3) toH3.hidden = t4;
+  const galH3 = $("#galToH3");
+  if (galH3) galH3.hidden = t4;
+  const bsSel = $("#animaBatchSize");
+  const bsHint = $("#animaBsHint");
+  if (bsSel) {
+    if (t4) { bsSel.value = "1"; bsSel.disabled = true; }
+    else bsSel.disabled = false;
+  }
+  if (bsHint) bsHint.textContent = t4 ? "（T4 模式固定为 1）" : "";
   if (t4 && (state.top === "video" || state.top === "agent")) setTop("anima");
 }
 
@@ -995,16 +1006,125 @@ function applyAnimaTurbo(on) {
   }
 }
 
+function animaJobSrc(j) {
+  return j.mock_output ? `outputs/${j.mock_output}` : viewUrl(j.image);
+}
+
+function renderAnimaGallery() {
+  const gal = $("#animaGallery");
+  const toolbar = $("#galleryToolbar");
+  if (!gal || !toolbar) return;
+  const animaJobs = state.jobs.filter(j => j.engine === "anima" && j.status === "done" && (j.image || j.mock_output));
+  const showGal = animaJobs.length > 0;
+  gal.hidden = !showGal;
+  toolbar.hidden = !showGal;
+  if (!showGal) return;
+
+  gal.className = `anima-gallery cols-${state.galCols || 2}`;
+  gal.innerHTML = animaJobs.map(j => {
+    const src = animaJobSrc(j);
+    const sel = state.galSelected.has(j.id);
+    return `<div class="gal-card ${sel ? "selected" : ""}" data-jid="${j.id}">
+      <div class="gal-top">
+        <input type="checkbox" data-gact="select" ${sel ? "checked" : ""}>
+        <button type="button" class="gal-star ${j.starred ? "on" : ""}" data-gact="star" title="收藏星标">★</button>
+      </div>
+      <img src="${src}" alt="" data-gact="detail">
+      <div class="gal-foot">
+        <span>seed ${j.seed}</span>
+        <span>${j.steps}步</span>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function pollAnimaBatch() {
+  clearTimeout(pollAnimaBatch.t);
+  try {
+    const batches = await api("api/anima/batch");
+    const cur = batches[0] || null;
+    state.activeAnimaBatch = cur;
+    const bar = $("#animaBatchBar");
+    const st = $("#animaBatchStatus");
+    if (cur && cur.status === "running") {
+      bar.hidden = false;
+      st.textContent = `批量抽卡中：已完成 ${cur.completed} / ${cur.total}`;
+      pollAnimaBatch.t = setTimeout(() => { loadJobs(); pollAnimaBatch(); }, 1000);
+    } else if (cur && (cur.status === "done" || cur.status === "cancelled") && (Date.now() / 1000 - (cur.finished || cur.created)) < 25) {
+      bar.hidden = false;
+      st.textContent = cur.status === "cancelled"
+        ? `已中止剩余任务（保留已完成 ${cur.completed} / ${cur.total}）`
+        : `批量抽卡完成：${cur.completed} / ${cur.total}`;
+      $("#btnAnimaBatchStop").hidden = cur.status !== "running";
+    } else {
+      bar.hidden = true;
+    }
+    if (cur && cur.status === "running") $("#btnAnimaBatchStop").hidden = false;
+  } catch (e) {}
+}
+
+function openAnimaDetail(job) {
+  const modal = $("#animaDetailModal");
+  if (!modal) return;
+  $("#detailImg").src = animaJobSrc(job);
+  $("#detailMeta").textContent =
+    `提示词: ${job.prompt}\nSeed: ${job.seed} | 尺寸: ${job.width}×${job.height} | 步数: ${job.steps} | CFG: ${job.cfg}\n` +
+    `Turbo: ${job.turbo ? "开启" : "关闭"} | LoRA: ${job.lora_name || "None"} (${job.lora_strength ?? 0.8})`;
+  const t4 = !!state.config?.t4_compat;
+  $("#detailActions").innerHTML = `
+    <button type="button" class="pill small" data-dact="reuse">♻ 复用参数</button>
+    <a class="pill small" href="${downloadUrl(animaJobSrc(job))}" download>⬇ 下载</a>
+    ${!t4 ? `<button type="button" class="pill small blue" data-dact="toh3">🎬 发送到 H3</button>` : ""}
+    <button type="button" class="pill small danger" data-dact="del">删除</button>
+  `;
+  modal.dataset.jid = job.id;
+  modal.showModal();
+}
+
+async function sendAnimaJobsToH3(jobIds) {
+  if (state.config?.t4_compat) return toast("T4 兼容模式下禁用 H3 视频生成", true);
+  if (!jobIds.length) return toast("请先选择至少一张图片", true);
+  toast(`正在导入 ${jobIds.length} 张图片到 H3…`);
+  const items = [];
+  for (const id of jobIds) {
+    const item = await api("api/library/from_job", { id, folder: state.folder });
+    if (!assetById(item.id)) state.library.unshift(item);
+    items.push(item);
+  }
+  if (items.length === 1) {
+    state.videoMode = "frames";
+    setTop("video");
+    state.first = items[0].id;
+    state.last = null;
+    state.aspect = "auto";
+    syncSegs();
+    renderSlots();
+  } else {
+    state.videoMode = "ref";
+    setTop("video");
+    for (const it of items.slice(0, 9)) {
+      if (!state.tray.some(t => t.id === it.id)) state.tray.push({ id: it.id, use_audio: true, extend: false });
+    }
+    renderTray();
+    renderLibrary();
+  }
+  toast("已载入 H3 视频生成槽位 🎬");
+}
+
 async function generateAnima() {
+  const bmode = $("#animaBatchMode")?.value || "single";
   const prompt = $("#animaPrompt").value.trim();
-  if (!prompt) return toast("请先输入 Anima 生图提示词", true);
+  const batchPrompts = $("#animaBatchPrompts")?.value.trim() || "";
+  if (bmode !== "prompts" && !prompt) return toast("请先输入 Anima 生图提示词", true);
+  if (bmode === "prompts" && !batchPrompts) return toast("请至少输入一行批量提示词", true);
+
   const btn = $("#btnAnimaGen");
   btn.disabled = true;
   const oldText = btn.textContent;
-  btn.textContent = "⏳ 生成中…";
+  btn.textContent = "⏳ 提交中…";
   try {
     const turbo = !!$("#animaTurbo")?.checked;
-    const body = {
+    const baseBody = {
       prompt,
       negative_prompt: $("#animaNeg").value.trim(),
       width: +$("#animaWidth").value || 1024,
@@ -1014,19 +1134,28 @@ async function generateAnima() {
       sampler: $("#animaSampler")?.value || (turbo ? "euler" : "er_sde"),
       turbo,
       seed: $("#animaSeed").value ? +$("#animaSeed").value : null,
+      seed_mode: $("#animaSeedMode")?.value || "random",
+      batch_size: +($("#animaBatchSize")?.value || 1),
       lora_name: $("#animaLora").value || "None",
       lora_strength: +$("#animaLoraStrength").value,
     };
-    const r = await api("api/anima", body);
-    lastAnimaJob = r.job;
-    if (r.image_url) {
-      $("#animaPreviewImg").src = r.image_url;
-      $("#btnAnimaDownload").href = r.download_url || downloadUrl(r.image_url);
-      $("#animaResult").hidden = false;
+    if (bmode === "single") {
+      const r = await api("api/anima", baseBody);
+      lastAnimaJob = r.job;
+      await loadJobs();
+      await loadVram();
+      toast(r.job?.status === "done" ? "Anima 生图完成 🎨" : "Anima 任务已提交，右侧可查看实时进度 🎨");
+    } else {
+      const batchBody = Object.assign(baseBody, {
+        batch_mode: bmode,
+        batch_count: +$("#animaBatchCount").value || 4,
+        prompts: batchPrompts,
+      });
+      await api("api/anima/batch", batchBody);
+      toast("批量抽卡任务已启动 🎨");
+      await pollAnimaBatch();
+      await loadJobs();
     }
-    await loadJobs();
-    await loadVram();
-    toast(r.job?.status === "done" ? "Anima 生图完成 🎨" : "Anima 任务已提交，右侧可查看实时进度 🎨");
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -1104,6 +1233,96 @@ function bind() {
   });
   $("#btnAnimaGen").addEventListener("click", generateAnima);
   $("#animaTurbo")?.addEventListener("change", e => applyAnimaTurbo(e.target.checked));
+  $("#animaBatchMode")?.addEventListener("change", e => {
+    const v = e.target.value;
+    $("#animaBatchCountWrap").hidden = v !== "random";
+    $("#animaBatchPromptsWrap").hidden = v !== "prompts";
+  });
+  $("#btnAnimaBatchStop")?.addEventListener("click", async () => {
+    if (!state.activeAnimaBatch?.id) return;
+    await api("api/anima/batch/cancel", { id: state.activeAnimaBatch.id });
+    toast("已发送停止指令，当前张完成后将停止");
+    pollAnimaBatch();
+  });
+  $("#galleryColsSeg")?.addEventListener("click", e => {
+    const b = e.target.closest("[data-cols]");
+    if (!b) return;
+    state.galCols = +b.dataset.cols;
+    for (const btn of $("#galleryColsSeg").children) btn.classList.toggle("active", btn === b);
+    renderAnimaGallery();
+  });
+  $("#galSelAll")?.addEventListener("click", () => {
+    state.jobs.filter(j => j.engine === "anima" && j.status === "done").forEach(j => state.galSelected.add(j.id));
+    renderAnimaGallery();
+  });
+  $("#galSelStar")?.addEventListener("click", () => {
+    state.galSelected.clear();
+    state.jobs.filter(j => j.engine === "anima" && j.status === "done" && j.starred).forEach(j => state.galSelected.add(j.id));
+    renderAnimaGallery();
+  });
+  $("#galSelInv")?.addEventListener("click", () => {
+    state.jobs.filter(j => j.engine === "anima" && j.status === "done").forEach(j => {
+      if (state.galSelected.has(j.id)) state.galSelected.delete(j.id);
+      else state.galSelected.add(j.id);
+    });
+    renderAnimaGallery();
+  });
+  $("#galSelNone")?.addEventListener("click", () => { state.galSelected.clear(); renderAnimaGallery(); });
+  $("#galZip")?.addEventListener("click", async () => {
+    const ids = [...state.galSelected];
+    if (!ids.length) return toast("请先勾选至少一张图片", true);
+    try {
+      const r = await fetch("api/anima/zip", { method: "POST", body: JSON.stringify({ job_ids: ids }), headers: { "Content-Type": "application/json" } });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.statusText); }
+      const blob = await r.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "anima_batch.zip";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch (e) { toast(e.message, true); }
+  });
+  $("#galToH3")?.addEventListener("click", () => sendAnimaJobsToH3([...state.galSelected]).catch(e => toast(e.message, true)));
+  $("#animaGallery")?.addEventListener("click", async e => {
+    const card = e.target.closest(".gal-card");
+    if (!card) return;
+    const jid = card.dataset.jid;
+    const job = state.jobs.find(j => j.id === jid);
+    if (!job) return;
+    const act = e.target.dataset.gact;
+    if (act === "select") {
+      if (e.target.checked) state.galSelected.add(jid); else state.galSelected.delete(jid);
+      card.classList.toggle("selected", e.target.checked);
+    } else if (act === "star") {
+      await api("api/anima/star", { id: jid, starred: !job.starred });
+      job.starred = !job.starred;
+      renderAnimaGallery();
+    } else if (act === "detail") {
+      openAnimaDetail(job);
+    }
+  });
+  $("#closeAnimaDetail")?.addEventListener("click", () => $("#animaDetailModal").close());
+  $("#detailActions")?.addEventListener("click", async e => {
+    const modal = $("#animaDetailModal");
+    const job = state.jobs.find(j => j.id === modal.dataset.jid);
+    const act = e.target.dataset.dact;
+    if (!job || !act) return;
+    if (act === "reuse") {
+      $("#animaPrompt").value = job.prompt || "";
+      $("#animaSeed").value = job.seed ?? "";
+      setTop("anima");
+      modal.close();
+      toast("已复用该图的提示词与 Seed");
+    } else if (act === "toh3") {
+      modal.close();
+      await sendAnimaJobsToH3([job.id]).catch(err => toast(err.message, true));
+    } else if (act === "del") {
+      await api("api/jobs/delete", { id: job.id });
+      state.galSelected.delete(job.id);
+      modal.close();
+      loadJobs();
+    }
+  });
   $("#btnAnimaToH3").addEventListener("click", () => {
     if (lastAnimaJob) imageToVideo(lastAnimaJob).catch(err => toast(err.message, true));
   });

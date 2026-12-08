@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1376,10 +1377,20 @@ def _make_mock_png(width=256, height=256):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
 
 
+ANIMA_BATCH_PATH = DATA / "anima_batches.json"
+ANIMA_BATCH_LOCK = threading.Lock()
+ANIMA_BATCH_CANCEL = set()
+
+
 def active_job_count():
     with lock:
         jobs = load_json(JOBS_PATH, [])
-    return sum(1 for j in jobs if j.get("status") in ("queued", "running", "joining"))
+    count = sum(1 for j in jobs if j.get("status") in ("queued", "running", "joining"))
+    with ANIMA_BATCH_LOCK:
+        batches = load_json(ANIMA_BATCH_PATH, [])
+    if any(b.get("status") == "running" for b in batches):
+        count = max(1, count)
+    return count
 
 
 def has_active_job():
@@ -1907,19 +1918,10 @@ def build_anima_workflow(cfg, req, wf=None):
     return wf, params
 
 
-def generate_anima(cfg, req):
-    prompt = (req.get("prompt") or "").strip()
-    if not prompt:
-        raise ValueError("请先输入 Anima 生图提示词")
-    if has_active_job():
-        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
-    if not GEN_LOCK.acquire(blocking=False):
-        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
-
-    try:
+def _submit_single_anima(cfg, req, batch_id=None):
+    with GEN_LOCK:
         ensure_model_vram(cfg, "anima")
         wf, p = build_anima_workflow(cfg, req)
-
         if MOCK_MODE:
             job_id = uuid.uuid4().hex[:12]
             job = {
@@ -1929,6 +1931,7 @@ def generate_anima(cfg, req):
                 "width": p["width"], "height": p["height"], "steps": p["steps"], "cfg": p["cfg"],
                 "sampler": p["sampler"], "scheduler": p["scheduler"], "turbo": p["turbo"],
                 "lora_name": p["lora_name"], "lora_strength": p["lora_strength"],
+                "batch_size": p["batch_size"], "batch_id": batch_id, "starred": False,
                 "engine": "anima",
                 "progress": {"stage": "draw", "percent": 15, "eta": 2, "live": True},
             }
@@ -1937,7 +1940,7 @@ def generate_anima(cfg, req):
                 jobs.insert(0, job)
                 save_json(JOBS_PATH, jobs)
             threading.Thread(target=_mock_anima_worker, args=(job_id, p["width"], p["height"]), daemon=True).start()
-            return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
+            return job
 
         validate_and_adapt_anima_workflow(cfg, wf)
         prompt_id = queue_prompt(cfg, wf)
@@ -1948,15 +1951,220 @@ def generate_anima(cfg, req):
             "width": p["width"], "height": p["height"], "steps": p["steps"], "cfg": p["cfg"],
             "sampler": p["sampler"], "scheduler": p["scheduler"], "turbo": p["turbo"],
             "lora_name": p["lora_name"], "lora_strength": p["lora_strength"],
+            "batch_size": p["batch_size"], "batch_id": batch_id, "starred": False,
             "engine": "anima",
         }
         with lock:
             jobs = load_json(JOBS_PATH, [])
             jobs.insert(0, job)
             save_json(JOBS_PATH, jobs)
-        return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
+        return job
+
+
+def generate_anima(cfg, req):
+    prompt = (req.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("请先输入 Anima 生图提示词")
+    if is_generation_busy():
+        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
+    job = _submit_single_anima(cfg, req)
+    return {"ok": True, "job": job, "vram": get_vram_stats(cfg)}
+
+
+def _update_batch(batch_id, **fields):
+    with ANIMA_BATCH_LOCK:
+        batches = load_json(ANIMA_BATCH_PATH, [])
+        for b in batches:
+            if b["id"] == batch_id:
+                b.update(fields)
+                out = dict(b)
+                break
+        else:
+            out = None
+        save_json(ANIMA_BATCH_PATH, batches)
+    return out
+
+
+def _anima_batch_worker(cfg, batch_id, items):
+    job_ids = []
+    completed = 0
+    failed = 0
+    cancelled = False
+    try:
+        for idx, item_req in enumerate(items, 1):
+            if batch_id in ANIMA_BATCH_CANCEL:
+                cancelled = True
+                break
+            _update_batch(batch_id, current_index=idx)
+            job = _submit_single_anima(cfg, item_req, batch_id=batch_id)
+            job_ids.append(job["id"])
+            _update_batch(batch_id, job_ids=list(job_ids))
+            while True:
+                if MOCK_MODE:
+                    with lock:
+                        cur = next((j for j in load_json(JOBS_PATH, []) if j["id"] == job["id"]), None)
+                    time.sleep(0.15)
+                else:
+                    cur = next((j for j in refresh_jobs(cfg) if j["id"] == job["id"]), None)
+                    time.sleep(0.8)
+                if cur is None or cur["status"] in ("done", "error"):
+                    if cur and cur["status"] == "done":
+                        completed += 1
+                    else:
+                        failed += 1
+                    _update_batch(batch_id, completed=completed, failed=failed, job_ids=list(job_ids))
+                    break
+            if batch_id in ANIMA_BATCH_CANCEL:
+                cancelled = True
+                break
+        _update_batch(
+            batch_id,
+            status="cancelled" if cancelled else "done",
+            completed=completed,
+            failed=failed,
+            job_ids=list(job_ids),
+            finished=time.time(),
+        )
+    except Exception as e:
+        _update_batch(batch_id, status="error", error=str(e), finished=time.time())
     finally:
-        GEN_LOCK.release()
+        ANIMA_BATCH_CANCEL.discard(batch_id)
+
+
+def start_anima_batch(cfg, req):
+    if is_generation_busy():
+        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
+    batch_mode = (req.get("batch_mode") or "random").strip()
+    if batch_mode not in ("random", "prompts"):
+        raise ValueError("未知的批量抽卡模式")
+
+    seed_mode = (req.get("seed_mode") or "random").strip()
+    raw_seed = req.get("seed")
+    base_seed = int(raw_seed) if raw_seed not in (None, "", -1) else random.randint(0, 2**48)
+
+    items = []
+    if batch_mode == "random":
+        prompt = (req.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("请先输入 Anima 生图提示词")
+        count = max(1, min(50, int(req.get("batch_count") or 1)))
+        for i in range(count):
+            item = dict(req)
+            item["prompt"] = prompt
+            item["seed"] = (base_seed + i) if seed_mode == "increment" else random.randint(0, 2**48)
+            items.append(item)
+    else:
+        raw_prompts = req.get("prompts") or ""
+        if isinstance(raw_prompts, str):
+            lines = [ln.strip() for ln in raw_prompts.splitlines() if ln.strip()]
+        elif isinstance(raw_prompts, list):
+            lines = [str(ln).strip() for ln in raw_prompts if str(ln).strip()]
+        else:
+            lines = []
+        if not lines:
+            raise ValueError("请至少输入一行提示词")
+        lines = lines[:50]
+        for i, ln in enumerate(lines):
+            item = dict(req)
+            item["prompt"] = ln
+            item["seed"] = (base_seed + i) if seed_mode == "increment" else random.randint(0, 2**48)
+            items.append(item)
+
+    batch_id = "ab_" + uuid.uuid4().hex[:10]
+    batch = {
+        "id": batch_id,
+        "created": time.time(),
+        "status": "running",
+        "batch_mode": batch_mode,
+        "total": len(items),
+        "completed": 0,
+        "failed": 0,
+        "current_index": 0,
+        "job_ids": [],
+        "error": None,
+    }
+    with ANIMA_BATCH_LOCK:
+        batches = load_json(ANIMA_BATCH_PATH, [])
+        batches.insert(0, batch)
+        save_json(ANIMA_BATCH_PATH, batches[:30])
+    threading.Thread(target=_anima_batch_worker, args=(cfg, batch_id, items), daemon=True).start()
+    return {"ok": True, "batch": batch}
+
+
+def cancel_anima_batch(batch_id):
+    if not batch_id:
+        raise ValueError("缺少 batch id")
+    ANIMA_BATCH_CANCEL.add(batch_id)
+    b = _update_batch(batch_id, cancel_requested=True)
+    if b is None:
+        raise ValueError("找不到批量任务")
+    return {"ok": True, "batch": b}
+
+
+def star_anima_job(job_id, starred=True):
+    with lock:
+        jobs = load_json(JOBS_PATH, [])
+        found = None
+        for j in jobs:
+            if j["id"] == job_id:
+                j["starred"] = bool(starred)
+                found = j
+                break
+        if found is None:
+            raise ValueError("找不到该生图任务")
+        save_json(JOBS_PATH, jobs)
+    return {"ok": True, "id": job_id, "starred": bool(starred)}
+
+
+def build_anima_zip(cfg, job_ids):
+    if not job_ids:
+        raise ValueError("请先勾选至少一张图片")
+    with lock:
+        jobs_map = {j["id"]: j for j in load_json(JOBS_PATH, [])}
+    buf = io.BytesIO()
+    added = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, jid in enumerate(job_ids, 1):
+            job = jobs_map.get(jid)
+            if not job or job.get("status") != "done":
+                continue
+            img_bytes = None
+            if job.get("mock_output"):
+                p = OUTPUTS / job["mock_output"]
+                if p.is_file():
+                    img_bytes = p.read_bytes()
+            elif job.get("image"):
+                tmp = OUTPUTS / f"_zip_{jid}.png"
+                try:
+                    comfy_download(cfg, job["image"], tmp)
+                    img_bytes = tmp.read_bytes()
+                finally:
+                    tmp.unlink(missing_ok=True)
+            if not img_bytes:
+                continue
+            stem = f"{idx:03d}_{jid}"
+            zf.writestr(f"{stem}.png", img_bytes)
+            meta = {
+                "id": jid,
+                "prompt": job.get("prompt", ""),
+                "negative_prompt": job.get("negative_prompt", ""),
+                "seed": job.get("seed"),
+                "width": job.get("width"),
+                "height": job.get("height"),
+                "steps": job.get("steps"),
+                "cfg": job.get("cfg"),
+                "sampler": job.get("sampler"),
+                "scheduler": job.get("scheduler"),
+                "turbo": bool(job.get("turbo", False)),
+                "lora_name": job.get("lora_name", "None"),
+                "lora_strength": job.get("lora_strength"),
+                "starred": bool(job.get("starred", False)),
+            }
+            zf.writestr(f"{stem}.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            added += 1
+    if added == 0:
+        raise ValueError("所选图片尚未完成或文件不存在")
+    return buf.getvalue()
 
 
 def saved_image(entry):
@@ -2530,6 +2738,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(get_vram_stats(cfg))
             if url.path == "/api/loras":
                 return self.send_json(list_loras(cfg))
+            if url.path == "/api/anima/batch":
+                return self.send_json(load_json(ANIMA_BATCH_PATH, [])[:10])
             if url.path == "/api/agent/runs":
                 return self.send_json(agent_runs())
             if url.path == "/api/config":
@@ -2604,6 +2814,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(generate_image(cfg, b) if b.get("mode") == "image" else generate(cfg, b))
             if url.path == "/api/anima":
                 return self.send_json(generate_anima(cfg, self.body_json()))
+            if url.path == "/api/anima/batch":
+                return self.send_json(start_anima_batch(cfg, self.body_json()))
+            if url.path == "/api/anima/batch/cancel":
+                return self.send_json(cancel_anima_batch(self.body_json().get("id")))
+            if url.path == "/api/anima/star":
+                b = self.body_json()
+                return self.send_json(star_anima_job(b["id"], b.get("starred", True)))
+            if url.path == "/api/anima/zip":
+                b = self.body_json()
+                zbytes = build_anima_zip(cfg, b.get("job_ids") or [])
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(zbytes)))
+                self.send_header("Content-Disposition", 'attachment; filename="anima_batch.zip"')
+                self.end_headers()
+                return self.wfile.write(zbytes)
             if url.path == "/api/vram/clear":
                 return self.send_json(clear_vram(cfg))
             if url.path == "/api/agent/test":

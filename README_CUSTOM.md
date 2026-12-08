@@ -2,11 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/normanzhou1/minimax-h3-colab-customed/blob/main/H3_Toybox.ipynb)
 
-本分支基于 `dseditor/minimax-h3-colab` 仓库，仅针对 **Toybox** 模块进行二次开发，适配 **Google Colab Pro (NVIDIA L4 24GB)** 与本地 `--mock` 调试环境。
-
-6. **暗色调简约风重构与双层选项卡架构**
-   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
-   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
+本分支基于 `dseditor/minimax-h3-colab` 仓库，仅针对 **Toybox** 模块进行二次开发，适配 **Google Colab Pro (NVIDIA L4 / A100)**、**免费版 T4 兼容模式** 与本地 `--mock` 调试环境。
 
 ---
 
@@ -37,6 +33,14 @@
    - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
    - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
 
+7. **Anima 快速出图 LoRA (`⚡ 快速出图 (Turbo)`) 与 Colab 下载进度条**
+   - `scripts/setup_anima.py` 新增 `anima-turbo-lora-v0.2.safetensors`（约 149 MB）下载至 `ComfyUI/models/loras/anima/`，与 `custom_drive` 隔离；`H3_Toybox.ipynb` 第 ② 格改为在内核进程内直接调用 `download_anima_models()`，同步显示 Hugging Face 实时下载进度条。
+   - `workflows/anima_api.json` 串联双 `LoraLoader`（节点 `4` 挂载 Drive 自定义 LoRA，节点 `11` 挂载 Turbo LoRA），开启 Turbo 时前后端自动联动 **8–12 步 / CFG `1.0` / `euler` / `simple`**，关闭后自动恢复用户原参数。
+
+8. **Anima 批量抽卡与画廊闭环**
+   - 新增 `/api/anima/batch`、`/api/anima/batch/cancel`、`/api/anima/star`、`/api/anima/zip`，默认采用队列顺序出图防 T4 OOM（非 T4 模式支持 `batch_size` 1/2/4），支持同提示词随机/递增抽卡与多行提示词队列（1–50 张）。
+   - 右侧画廊支持 2/3/4 列切换、实时流式上屏、停止剩余任务、星标收藏、点击查看 Seed/参数详情并复用、批量打包下载 ZIP（含 `.png` 与 `.json` 元数据），以及单图/多图一键发送到 H3 视频生成。
+
 ---
 
 ## Colab 启动步骤
@@ -55,10 +59,6 @@
      - API 密钥：填入你的 DeepSeek Key
      - 模型名称：`deepseek-chat`（或 `deepseek-reasoner`）
      - **发送参考图片**保持关闭 → 点击 `🔍 验证 Agent 连接` → 保存。
-
-6. **暗色调简约风重构与双层选项卡架构**
-   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
-   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
 
 ---
 
@@ -85,10 +85,6 @@ py toybox/server.py --mock --t4-compat --port 8190
 - `GET /api/loras` 返回模拟 LoRA 列表；
 - `GET /api/vram` 与 `POST /api/vram/clear` 模拟 L4 显存变化；
 - `POST /api/anima` 延迟 2 秒返回本地占位 PNG，并验证并发 `429` 互斥锁与 `?download=1` 直接下载。
-
-6. **暗色调简约风重构与双层选项卡架构**
-   - `toybox/static/` 采用零构建原生 HTML5 + CSS Variables 暗色简约主题，顶部状态栏实时显示 GPU 档位、显存占用、队列任务数与 ComfyUI 连接状态。
-   - 一级导航划分为 `🎨 Anima 生图`、`🎬 H3 视频生成`（含参考生成/首尾帧/纯文字/P-H3 图片）、`🤖 短片 Agent`、`⚙ 系统与高级设置`，每个主面板内置 `基础生成` / `高级参数` 二级选项卡，自动记忆用户界面偏好。
 
 ---
 

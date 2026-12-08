@@ -176,6 +176,20 @@
         <div class="options anima-opts">
           <div class="opt"><label>宽度 (Width)</label><input id="animaWidth" type="number" min="256" max="2048" step="64" value="1024"></div>
           <div class="opt"><label>高度 (Height)</label><input id="animaHeight" type="number" min="256" max="2048" step="64" value="1024"></div>
+          <div class="opt">
+            <label>抽卡模式</label>
+            <select id="animaBatchMode">
+              <option value="single">单张生成</option>
+              <option value="random">同提示词随机抽卡</option>
+              <option value="prompts">多行提示词队列</option>
+            </select>
+          </div>
+          <div class="opt" id="animaBatchCountWrap" hidden><label>抽卡数量 (1–50)</label><input id="animaBatchCount" type="number" min="1" max="50" value="4"></div>
+        </div>
+        <div id="animaBatchPromptsWrap" class="anima-grid" hidden>
+          <label>多行提示词队列（每行一条提示词，按顺序渲染）
+            <textarea id="animaBatchPrompts" rows="4" placeholder="1girl, red dress, street at night&#10;1girl, blue kimono, cherry blossoms&#10;1boy, cyberpunk jacket, neon rain"></textarea>
+          </label>
         </div>
         <div class="rewrite-row">
           <label class="switch"><input id="animaTurbo" type="checkbox"><span></span> ⚡ 快速出图 (Turbo) <small class="hint">8–12 步</small></label>
@@ -201,6 +215,14 @@
           <div class="opt"><label>步数 (Steps)</label><input id="animaSteps" type="number" min="1" max="100" value="30"></div>
           <div class="opt"><label>CFG</label><input id="animaCfg" type="number" min="1" max="20" step="0.5" value="4.5"></div>
           <div class="opt"><label>Seed（留空＝随机）</label><input id="animaSeed" type="number" placeholder="随机"></div>
+          <div class="opt">
+            <label>批量 Seed 策略</label>
+            <select id="animaSeedMode"><option value="random">每张随机</option><option value="increment">从起始 Seed 递增</option></select>
+          </div>
+          <div class="opt">
+            <label>Latent batch_size <small class="hint" id="animaBsHint"></small></label>
+            <select id="animaBatchSize"><option value="1">1（安全防 OOM）</option><option value="2">2</option><option value="4">4</option></select>
+          </div>
           <div class="opt">
             <label>LoRA 模型 <button type="button" id="btnRefreshLoras" class="pill small" title="刷新 LoRA 列表">↻</button></label>
             <select id="animaLora"><option value="None">None</option></select>
@@ -318,10 +340,46 @@
 
   <!-- 结果与画廊区 -->
   <section class="panel results">
-    <div class="panel-head"><h2><span class="dot blue"></span>生成结果</h2></div>
+    <div class="panel-head">
+      <h2><span class="dot blue"></span>生成结果与画廊</h2>
+      <div class="seg cols-seg" id="galleryColsSeg" title="画廊列数">
+        <button type="button" data-cols="2" class="active">2列</button>
+        <button type="button" data-cols="3">3列</button>
+        <button type="button" data-cols="4">4列</button>
+      </div>
+    </div>
+    <div id="animaBatchBar" class="batch-bar" hidden>
+      <span id="animaBatchStatus">已完成 0 / 0</span>
+      <button id="btnAnimaBatchStop" type="button" class="pill small danger">⏹ 停止剩余任务</button>
+    </div>
+    <div id="galleryToolbar" class="gallery-toolbar" hidden>
+      <div class="actions">
+        <button type="button" class="pill small" id="galSelAll">全选</button>
+        <button type="button" class="pill small" id="galSelStar">仅选星标</button>
+        <button type="button" class="pill small" id="galSelInv">反选</button>
+        <button type="button" class="pill small" id="galSelNone">清空</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="pill small" id="galZip">📦 打包下载 ZIP</button>
+        <button type="button" class="pill small blue" id="galToH3">🎬 发送到 H3</button>
+      </div>
+    </div>
+    <div id="animaGallery" class="anima-gallery cols-2" hidden></div>
     <div id="jobList" class="job-list"></div>
   </section>
 </main>
+
+<dialog id="animaDetailModal" class="detail-dialog">
+  <div class="detail-head">
+    <h3>🎨 Anima 图像详情</h3>
+    <button type="button" id="closeAnimaDetail" class="pill small">✕</button>
+  </div>
+  <div class="detail-body">
+    <img id="detailImg" src="" alt="">
+    <div id="detailMeta" class="detail-meta"></div>
+    <div class="detail-actions" id="detailActions"></div>
+  </div>
+</dialog>
 
 <div id="toast" class="toast" hidden></div>
 <script src="static/app.js"></script>

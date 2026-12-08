@@ -258,7 +258,7 @@
     "inputs": {
       "attention": "comfy kitchen attention",
       "model": [
-        "405",
+        "406",
         0
       ]
     },
@@ -527,6 +527,22 @@
     "class_type": "LoraLoaderModelOnly",
     "_meta": {
       "title": "LoraLoaderModelOnly (Ref2V Anime Style)",
+      "cnr_id": "comfy-core",
+      "ver": "0.40.0"
+    }
+  },
+  "406": {
+    "inputs": {
+      "lora_name": "h3_antiburn_universal_v1.safetensors",
+      "strength_model": 0.0,
+      "model": [
+        "405",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoraLoaderModelOnly (Anti-Burn)",
       "cnr_id": "comfy-core",
       "ver": "0.40.0"
     }

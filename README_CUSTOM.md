@@ -53,6 +53,12 @@
       - `a100_80g`（且可用磁盘 `>= 100 GiB`）：升级加载 `pruned_bf16` 主模型 + `fp16` Video VAE 并启用 `comfy kitchen attention`；磁盘不足 `100 GiB` 自动降级为 `a100_40g` 并告警。
     - 严禁在 A100 分支选用 `fp8_scaled`；`server.py` 动态注入 `WF.json` 节点 `192` 与 `36` 并在顶部状态栏显示当前档位与精度。
 
+11. **>15 秒长视频双模式 (`🎞 长视频 (>15s)`)**
+    - 完整模式自动拉取 `Imagineer13/H3-Anti-Burn-LoRA`（`h3_antiburn_universal_v1.safetensors`）至 `ComfyUI/models/loras/`，并在 `toybox/WF.json` 节点 `406` 预留动态槽位。
+    - **模式 A（单镜头自动延伸）**：支持 `16–60` 秒总时长与 `5 / 10` 秒步长（自动按 24fps `17k+5` 帧网格对齐），第 1 段正常生成，第 2 段起自动衔接 Motion Context 并挂载 Anti-Burn LoRA（默认 `0.5`）抑制面部烧毁，最终由 `ffmpeg` 附带 `0.15s` audio crossfade 拼接成片。
+    - **模式 B（多短镜头拼接）**：支持手动编辑或 AI 一键拆分 `<= 15s` 分镜列表，各段共享 Ref2VA 参考图但清空上一段 Motion Context 实现硬切转场。
+    - 逐段保存中间 `.mp4` 并在顶部实时上报进度，支持中途取消并保留已完成片段下载。
+
 ---
 
 ## Colab 启动步骤

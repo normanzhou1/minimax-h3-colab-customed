@@ -10,17 +10,19 @@ const PLACEHOLDER = {
   frames: "描述从首帧走到尾帧之间发生什么（只放一张也可以）。\n例：她放下手上的書，起身走到窗边拉开窗簾，陽光洒进整个房间。",
   text: "用文字描述整支视频：画面、动作、对白、声音。\n例：深夜的便利商店，店員一边打哈欠一边补貨，门鈴突然响起，一只淋湿的橘猫走了进来。",
   agent: "一句话说你想要的短片，参考图会自动分配到每一段。\n例：@图片1 的少女在月下花田遇见一只迷路的小狐狸，最后抱着牠一起回家。\n做好之后，可以在下面用一句话修改（例：第二段改成下雨），只会重做受影响的段落。",
-  projects: "写一句想法、贴上一份大綱，按「🎬 开一部新作品」；或点下面的方块继续做已有的作品。\n例：外送員小雨在暴雨夜送餐到顶楼豪宅，开门的是三年前不告而别的前男友阿凱……",
+  projects: "写一句想法、贴上一份大纲，按「🎬 开一部新作品」；或点下面的方块继续做已有的作品。\n例：外送员小雨在暴雨夜送餐到顶楼豪宅，开门的是三年前不告而别的前男友阿凯……",
+  long: "描述一段 >15 秒的长镜头或完整剧情；支持单镜头自动延伸（含 Anti-Burn 防烧毁）或多短镜头硬切拼接。",
   image: "描述你想要的画面；有参考图就用 @ 标记它们。\n例：@图片1 的女孩穿着 @图片2 的外套，站在雨夜的霓虹街口，回头看镜头。\n画好之后按「🎬 变成视频」，这张图就会直接当首帧动起来。",
 };
 const TASK_NAME = { Ref2VA: "参考", T2VA: "纯文字", I2VA: "首帧", FL2VA: "首尾帧", L2VA: "尾帧", T2I: "文生图", Edit: "参考生图" };
 const REF_HINT = {
   ref: "在素材库按「＋参考」加入，再用 <b>@</b> 标记；视频可以切成「延伸」",
-  image: "最多 9 张参考图，用 <b>@</b> 标记；不标记就照順序全部使用",
-  agent: "角色、场景的参考图（照順序叫 图片1、图片2…），规划模型会决定每一段用哪几张",
+  long: "可加入 Ref2VA 参考图（所有片段共享参考图锁人物与画风）",
+  image: "最多 9 张参考图，用 <b>@</b> 标记；不标记就照顺序全部使用",
+  agent: "角色、场景的参考图（照顺序叫 图片1、图片2…），规划模型会决定每一段用哪几张",
 };
 // tray-using modes that only take pictures
-const PICTURE_TRAY = new Set(["image", "agent"]);
+const PICTURE_TRAY = new Set(["image", "agent", "long"]);
 
 const UI_PREFS_KEY = "h3toybox_ui_prefs";
 function loadUiPrefs() {
@@ -306,9 +308,9 @@ function setMode(mode) {
   const isAnima = mode === "anima";
   const isSettings = mode === "settings";
   if (!isProjects && !isAnima && !isSettings && mode !== "agent") state.videoMode = mode;
-  const isImage = mode === "image", isAgent = mode === "agent";
-  const group = isImage ? "image" : isAgent ? "agent" : isProjects ? "projects" : isAnima ? "anima" : isSettings ? "settings" : "video";
-  const showMain = group === "video" || group === "image" || group === "agent";
+  const isImage = mode === "image", isAgent = mode === "agent", isLong = mode === "long";
+  const group = isImage ? "image" : isAgent ? "agent" : isLong ? "long" : isProjects ? "projects" : isAnima ? "anima" : isSettings ? "settings" : "video";
+  const showMain = group === "video" || group === "image" || group === "agent" || group === "long";
   $("#animaPane").hidden = !isAnima;
   $("#settingsPane").hidden = !isSettings;
   $("#projPane").hidden = !isProjects;
@@ -321,13 +323,19 @@ function setMode(mode) {
   $(".editor-wrap").hidden = isAnima || isProjects || isSettings;
   $("#basicOpts").hidden = isProjects || isAnima || isSettings;
   for (const b of $("#modeTabs").children) b.classList.toggle("active", b.dataset.mode === mode);
-  $("#modeTabs").hidden = !(group === "video" || group === "image");
-  for (const el of document.querySelectorAll(".opt[data-only]")) el.hidden = !el.dataset.only.split(" ").includes(group);
+  $("#modeTabs").hidden = !(group === "video" || group === "image" || group === "long");
+  for (const el of document.querySelectorAll(".opt[data-only]")) {
+    const allowed = el.dataset.only.split(" ");
+    el.hidden = !(allowed.includes(group) || (group === "long" && allowed.includes("video") && !el.querySelector("#seconds")));
+  }
   $("#refHint").innerHTML = REF_HINT[PICTURE_TRAY.has(mode) ? mode : "ref"];
-  $("#rewriteRow").hidden = isAgent || isProjects || isAnima || isSettings;
+  $("#rewriteRow").hidden = isAgent || isLong || isProjects || isAnima || isSettings;
+  $("#longRow").hidden = !isLong;
+  $("#longPanel").hidden = !isLong;
   $("#agentRow").hidden = !isAgent;
   $("#agentPanel").hidden = !isAgent;
-  $("#rewriteBox").hidden = isAgent || isAnima || isProjects || isSettings || !$("#rewriteText").value;
+  $("#rewriteBox").hidden = isAgent || isLong || isAnima || isProjects || isSettings || !$("#rewriteText").value;
+  if (isLong) loadLongRuns();
   if (!state.busy) $("#btnGenerate").textContent = isImage ? "🖼 生成图片" : "🎬 生成视频";
   if (state.config && !isAnima && !isSettings) checkRewriter();
   $("#prompt").placeholder = PLACEHOLDER[mode] || "";
@@ -677,6 +685,58 @@ async function imageToVideo(job) {
   // otherwise this clip goes out with the raw Chinese description and H3 reads it aloud / burns subtitles
   await checkRewriter();
   await doGenerate();
+}
+
+async function startLongVideo() {
+  const long_mode = $("#longModeSelect").value;
+  const tray = state.tray.filter(t => assetById(t.id)?.kind === "image");
+  const body = {
+    long_mode,
+    prompt: $("#prompt").value.trim(),
+    total_seconds: +$("#longTotalSec").value || 20,
+    step_seconds: +$("#longStepSec").value || 5,
+    anti_burn_strength: +($("#antiBurnStrength")?.value ?? 0.5),
+    aspect: state.aspect === "auto" ? "16:9" : state.aspect,
+    resolution: state.resolution,
+    intensity: state.intensity,
+    anime_style: !!$("#animeStyleToggle")?.checked,
+    anime_strength: +($("#animeStyleStrength")?.value ?? 1.0),
+    skill: $("#skill").value,
+    fast: $("#fastMode").checked,
+    tray,
+  };
+  if (long_mode === "multi_shot") {
+    const lines = ($("#longShotsInput").value || "").split("\n").map(s => s.trim()).filter(Boolean);
+    body.shots = lines.map(ln => {
+      const m = ln.match(/^(\d+(?:\.\d+)?)\s*[|｜:]\s*(.+)$/);
+      return m ? { seconds: +m[1], prompt: m[2].trim() } : { seconds: 5, prompt: ln };
+    });
+  }
+  await api("api/long_video/start", body);
+  toast("长视频任务已启动 🎞");
+  loadLongRuns();
+}
+
+async function loadLongRuns() {
+  clearTimeout(loadLongRuns.t);
+  if (state.mode !== "long") return;
+  let runs = [];
+  try { runs = await api("api/long_video/runs"); } catch (e) { return; }
+  const panel = $("#longPanel");
+  panel.innerHTML = runs.slice(0, 5).map(r => {
+    const segLinks = (r.segment_files || []).map((f, i) => `<a class="pill small" href="${downloadUrl("outputs/" + f)}" download>⬇ 片段 ${i + 1}</a>`).join(" ");
+    const fin = r.final_video ? `<video controls preload="metadata" src="outputs/${r.final_video}"></video>
+      <div class="actions"><a class="pill small blue" href="${downloadUrl("outputs/" + r.final_video)}" download>⬇ 下载拼接成片</a></div>` : "";
+    return `<div class="run" data-lv="${r.id}">
+      <h3>${r.long_mode === "auto_extend" ? "单镜头自动延伸" : "多短镜头拼接"} · ${r.completed_segments}/${r.total_segments} 段</h3>
+      <div class="rmeta"><span>${r.status}</span>${r.current_segment && r.status === "running" ? `<span>正在生成第 ${r.current_segment} / ${r.total_segments} 段</span>` : ""}</div>
+      ${r.error ? `<div class="error">${esc(r.error)}</div>` : ""}
+      ${fin}
+      ${segLinks ? `<div class="actions" style="margin-top:6px">${segLinks}</div>` : ""}
+      ${r.status === "running" ? `<div class="actions" style="margin-top:8px"><button type="button" class="pill small danger" data-lvstop="${r.id}">⏹ 取消剩余分段</button></div>` : ""}
+    </div>`;
+  }).join("") || `<div class="hint">还没有长视频任务。</div>`;
+  if (runs.some(r => r.status === "running")) loadLongRuns.t = setTimeout(loadLongRuns, 2000);
 }
 
 // ------------------------------------------------------------ 🤖 短片 Agent
@@ -1347,6 +1407,26 @@ function bind() {
   });
   $("#fastMode").addEventListener("change", e => ($("#fastHint").textContent = e.target.checked ? "8 步" : "12 步"));
   $("#animeStyleStrength")?.addEventListener("input", e => ($("#animeStyleVal").textContent = (+e.target.value).toFixed(1)));
+  $("#antiBurnStrength")?.addEventListener("input", e => ($("#antiBurnVal").textContent = (+e.target.value).toFixed(2)));
+  $("#longTotalSec")?.addEventListener("input", e => ($("#longTotalVal").textContent = e.target.value));
+  $("#longModeSelect")?.addEventListener("change", e => {
+    const multi = e.target.value === "multi_shot";
+    $("#longTotalWrap").hidden = multi;
+    $("#longStepWrap").hidden = multi;
+    $("#longMultiShotWrap").hidden = !multi;
+  });
+  $("#btnSplitShots")?.addEventListener("click", async () => {
+    try {
+      const r = await api("api/long_video/split", { prompt: $("#prompt").value.trim(), total_seconds: +$("#longTotalSec").value || 20 });
+      $("#longShotsInput").value = (r.shots || []).map(s => `${s.seconds} | ${s.prompt}`).join("\n");
+      toast(`已拆分为 ${r.shots.length} 个短镜头 ✨`);
+    } catch (e) { toast(e.message, true); }
+  });
+  $("#btnLongVideo")?.addEventListener("click", () => startLongVideo().catch(e => toast(e.message, true)));
+  $("#longPanel")?.addEventListener("click", e => {
+    const id = e.target.dataset.lvstop;
+    if (id) api("api/long_video/cancel", { id }).then(() => { toast("已发送取消指令"); loadLongRuns(); }).catch(err => toast(err.message, true));
+  });
 
   $("#projGrid").addEventListener("click", e => {
     const c = e.target.closest("[data-proj]");

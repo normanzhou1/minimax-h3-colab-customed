@@ -67,6 +67,7 @@
       <button data-mode="ref" class="mode active"><b>🧸 参考生成</b><small>图片·视频·声音当参考</small></button>
       <button data-mode="frames" class="mode"><b>🎞 首尾帧</b><small>指定第一格/最后一格</small></button>
       <button data-mode="text" class="mode"><b>✏️ 纯文字</b><small>只靠一段描述</small></button>
+      <button data-mode="long" class="mode"><b>🎞 长视频 (&gt;15s)</b><small>自动延伸 / 多镜头拼接</small></button>
       <button data-mode="image" class="mode"><b>🖼 P-H3 图片</b><small>文生图与参考编辑</small></button>
     </div>
 
@@ -114,6 +115,28 @@
           <label>秒数 <b id="secondsVal">10</b> 秒 <span id="extendNote" class="hint" hidden>（前 0.9 秒是接缝，会被剪掉）</span></label>
           <input id="seconds" type="range" min="3" max="15" step="1" value="10">
         </div>
+        <div class="opt" data-only="long">
+          <label>长视频模式</label>
+          <select id="longModeSelect">
+            <option value="auto_extend">模式 A：单镜头自动延伸</option>
+            <option value="multi_shot">模式 B：多短镜头拼接</option>
+          </select>
+        </div>
+        <div class="opt" data-only="long" id="longTotalWrap">
+          <label>目标总时长 <b id="longTotalVal">20</b> 秒</label>
+          <input id="longTotalSec" type="range" min="16" max="60" step="1" value="20">
+        </div>
+        <div class="opt" data-only="long" id="longStepWrap">
+          <label>单段步长</label>
+          <select id="longStepSec"><option value="5">5 秒 / 段</option><option value="10">10 秒 / 段</option></select>
+        </div>
+      </div>
+      <div id="longMultiShotWrap" class="anima-grid" hidden>
+        <div class="area-head">
+          <span>多短镜头分镜列表（每段 ≤ 15 秒，硬切转场）</span>
+          <button id="btnSplitShots" type="button" class="pill small blue">✨ AI 拆分上方描述为分镜</button>
+        </div>
+        <textarea id="longShotsInput" rows="4" placeholder="每行一个镜头，例如：&#10;5 | 少女站在雨夜霓虹街头回头看镜头&#10;5 | 她撑起透明雨伞走向街角咖啡馆&#10;5 | 推开木门，暖黄灯光映在她的脸上"></textarea>
       </div>
     </div>
 
@@ -143,7 +166,11 @@
           <label>画风强度 <b id="animeStyleVal">1.0</b> <small class="hint">(-5 ~ +5，0=跳过)</small></label>
           <input id="animeStyleStrength" type="range" min="-5" max="5" step="0.1" value="1.0">
         </div>
-        <div class="opt" data-only="video">
+        <div class="opt" data-only="long">
+          <label>防面部烧毁强度 (Anti-Burn LoRA) <b id="antiBurnVal">0.50</b></label>
+          <input id="antiBurnStrength" type="range" min="0" max="1.2" step="0.05" value="0.5">
+        </div>
+        <div class="opt" data-only="video long">
           <label>导演 Skill</label>
           <select id="skill"><option value="">不使用</option></select>
         </div>
@@ -321,6 +348,11 @@
       <span class="hint">上面写一句想法（或贴大纲）就能开新作品；点方块继续做已有的作品</span>
       <div class="actions"><button id="btnNewProject" class="pill big blue">🎬 开一部新作品</button></div>
     </div>
+    <div class="rewrite-row" id="longRow" hidden>
+      <span class="hint">自动按 24fps 17k+5 帧网格对齐并分段执行；中途取消会保留已完成片段</span>
+      <div class="actions"><button id="btnLongVideo" class="pill big blue">🎞 开始长视频生成</button></div>
+    </div>
+    <div id="longPanel" class="agent-panel" hidden></div>
     <div class="rewrite-row" id="agentRow" hidden>
       <span class="hint">一次规划整支短片 → 逐段生成并自动接起来；做好之后可以在下面用一句话修改</span>
       <div class="actions"><button id="btnAgent" class="pill big blue">🤖 开始做短片</button></div>

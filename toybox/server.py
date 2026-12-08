@@ -112,7 +112,9 @@ DEFAULT_CONFIG = {
         "drama": ["53", "400", "404"],
         "action": ["342", "344", "343"],
         "style_anime": ["405"],
+        "anti_burn": ["406"],
     },
+    "long_video": {"anti_burn_strength": 0.5, "audio_crossfade": 0.15},
     "intensity_multipliers": {"low": 0.6, "mid": 1.0, "high": 1.3},
     # extension (H3 Motion Context): frames of the source tail pinned into the new clip
     "extend": {"context_length": "22", "audio_context_length": 24, "tail_seconds": 3.0},
@@ -1368,6 +1370,16 @@ def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
             bypass(wf, node_id)
         else:
             node["inputs"]["strength_model"] = round(anime_strength, 4)
+
+    anti_burn = float(req.get("anti_burn_strength") or 0.0)
+    for node_id in cfg["loras"].get("anti_burn", []):
+        node = wf.get(node_id)
+        if node is None:
+            continue
+        if anti_burn <= 0:
+            bypass(wf, node_id)
+        else:
+            node["inputs"]["strength_model"] = round(anti_burn, 4)
     return wf, wf[N_SAMPLER]["inputs"]["seed"]
 
 
@@ -1416,6 +1428,10 @@ ANIMA_BATCH_PATH = DATA / "anima_batches.json"
 ANIMA_BATCH_LOCK = threading.Lock()
 ANIMA_BATCH_CANCEL = set()
 
+LONG_VIDEOS_PATH = DATA / "long_videos.json"
+LONG_VIDEO_LOCK = threading.Lock()
+LONG_VIDEO_CANCEL = set()
+
 
 def active_job_count():
     with lock:
@@ -1424,6 +1440,10 @@ def active_job_count():
     with ANIMA_BATCH_LOCK:
         batches = load_json(ANIMA_BATCH_PATH, [])
     if any(b.get("status") == "running" for b in batches):
+        count = max(1, count)
+    with LONG_VIDEO_LOCK:
+        lvs = load_json(LONG_VIDEOS_PATH, [])
+    if any(r.get("status") == "running" for r in lvs):
         count = max(1, count)
     return count
 
@@ -2276,6 +2296,277 @@ def saved_video(entry):
     return None
 
 
+def align_h3_seconds(seconds, fps=FPS):
+    """Align requested duration to H3's 17k + 5 frame grid at 24 fps."""
+    raw = max(5, round(float(seconds) * fps))
+    aligned = raw + (5 - (raw % 17)) % 17
+    return aligned, round(aligned / fps, 3)
+
+
+def stitch_clips(clip_paths, dest, crossfade=0.15):
+    """Concatenate mp4 segments via ffmpeg, applying audio crossfade between adjacent clips."""
+    paths = [Path(p) for p in clip_paths if Path(p).is_file()]
+    if not paths:
+        raise RuntimeError("没有可拼接的视频片段")
+    if len(paths) == 1:
+        shutil.copyfile(paths[0], dest)
+        return dest
+    exe = ffmpeg_exe()
+    cmd = [exe, "-y", "-loglevel", "error"]
+    for p in paths:
+        cmd += ["-i", str(p)]
+    n = len(paths)
+    v_inputs = "".join(f"[{i}:v]" for i in range(n))
+    if crossfade and float(crossfade) > 0:
+        d = round(float(crossfade), 3)
+        a_parts = [f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}]" for i in range(n)]
+        cur_a = "a0"
+        for i in range(1, n):
+            nxt = f"ax{i}" if i < n - 1 else "a"
+            a_parts.append(f"[{cur_a}][a{i}]acrossfade=d={d}:c1=tri:c2=tri[{nxt}]")
+            cur_a = nxt
+        fc = ";".join(a_parts) + f";{v_inputs}concat=n={n}:v=1:a=0[v]"
+    else:
+        a_inputs = "".join(f"[{i}:a]" for i in range(n))
+        fc = f"{v_inputs}concat=n={n}:v=1:a=0[v];{a_inputs}concat=n={n}:v=0:a=1[a]"
+    cmd += [
+        "-filter_complex", fc,
+        "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-crf", "17", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return dest
+
+
+def _lv_update(run_id, **fields):
+    with LONG_VIDEO_LOCK:
+        runs = load_json(LONG_VIDEOS_PATH, [])
+        out = None
+        for r in runs:
+            if r["id"] == run_id:
+                r.update(fields)
+                out = dict(r)
+                break
+        save_json(LONG_VIDEOS_PATH, runs)
+    return out
+
+
+def _build_auto_extend_segments(total_seconds, step_seconds, prompt, anti_burn_strength):
+    total = max(16.0, min(60.0, float(total_seconds or 20)))
+    step = max(4.0, min(15.0, float(step_seconds or 5)))
+    durations = []
+    rem = total
+    while rem > 0.01:
+        if rem <= step:
+            if durations and rem < 4.0:
+                durations[-1] = min(15.0, durations[-1] + rem)
+            else:
+                durations.append(max(4.0, rem))
+            break
+        durations.append(step)
+        rem -= step
+    segs = []
+    for idx, dur in enumerate(durations):
+        _, aligned_sec = align_h3_seconds(dur)
+        segs.append({
+            "index": idx + 1,
+            "prompt": prompt,
+            "seconds": aligned_sec,
+            "extend": idx > 0,
+            "anti_burn_strength": 0.0 if idx == 0 else float(anti_burn_strength),
+        })
+    return segs
+
+
+def _long_video_worker(cfg, run_id, req, seg_specs):
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    completed_files = []
+    prev_asset_id = None
+    cancelled = False
+    try:
+        for idx, seg in enumerate(seg_specs):
+            if run_id in LONG_VIDEO_CANCEL:
+                cancelled = True
+                break
+            _lv_update(run_id, current_segment=idx + 1)
+            seg_fname = f"lv_{run_id}_seg{idx + 1}.mp4"
+            seg_path = OUTPUTS / seg_fname
+
+            if MOCK_MODE:
+                time.sleep(0.35)
+                seg_path.write_bytes(b"MOCK_MP4_SEGMENT")
+                completed_files.append(seg_fname)
+                _lv_update(run_id, completed_segments=len(completed_files), segment_files=list(completed_files))
+                continue
+
+            tray = list(req.get("tray") or [])
+            if seg.get("extend") and prev_asset_id:
+                tray = [t for t in tray if not t.get("extend")]
+                tray.append({"id": prev_asset_id, "use_audio": True, "extend": True})
+            else:
+                tray = [dict(t, extend=False) for t in tray]
+
+            seg_req = {
+                "mode": "ref" if tray else "text",
+                "prompt": seg["prompt"],
+                "tray": tray,
+                "seconds": seg["seconds"],
+                "aspect": req.get("aspect", "16:9"),
+                "resolution": req.get("resolution", "720P"),
+                "intensity": req.get("intensity", "off"),
+                "anime_style": bool(req.get("anime_style", False)),
+                "anime_strength": req.get("anime_strength", 1.0),
+                "anti_burn_strength": seg.get("anti_burn_strength", 0.0),
+                "skill": req.get("skill", ""),
+                "fast": bool(req.get("fast", True)),
+                "seed": None,
+            }
+            job = generate(cfg, seg_req)
+            while True:
+                cur = next((j for j in refresh_jobs(cfg) if j["id"] == job["id"]), None)
+                if cur is None:
+                    raise RuntimeError("长视频片段任务丢失")
+                if cur["status"] == "error":
+                    raise RuntimeError(cur.get("error") or "片段生成失败")
+                if cur["status"] == "done":
+                    if cur.get("video"):
+                        comfy_download(cfg, cur["video"], seg_path)
+                    elif cur.get("full_video"):
+                        shutil.copyfile(OUTPUTS / cur["full_video"], seg_path)
+                    completed_files.append(seg_fname)
+                    _lv_update(run_id, completed_segments=len(completed_files), segment_files=list(completed_files))
+                    if seg_specs[idx + 1]["extend"] if idx + 1 < len(seg_specs) else False:
+                        item = add_output_to_library(cfg, cur["id"], req.get("folder"))
+                        prev_asset_id = item["id"]
+                    break
+                time.sleep(2.0)
+
+        final_name = None
+        if completed_files and not cancelled:
+            final_name = f"lv_{run_id}_final.mp4"
+            if MOCK_MODE:
+                (OUTPUTS / final_name).write_bytes(b"MOCK_FINAL_MP4")
+            else:
+                crossfade = cfg.get("long_video", {}).get("audio_crossfade", 0.15) if req.get("long_mode") == "auto_extend" else (
+                    cfg.get("long_video", {}).get("audio_crossfade", 0.15) if req.get("audio_crossfade", True) else 0.0
+                )
+                stitch_clips([OUTPUTS / f for f in completed_files], OUTPUTS / final_name, crossfade=crossfade)
+        _lv_update(
+            run_id,
+            status="cancelled" if cancelled else "done",
+            completed_segments=len(completed_files),
+            segment_files=list(completed_files),
+            final_video=final_name,
+            finished=time.time(),
+        )
+    except Exception as e:
+        _lv_update(
+            run_id,
+            status="error",
+            error=str(e),
+            completed_segments=len(completed_files),
+            segment_files=list(completed_files),
+            finished=time.time(),
+        )
+    finally:
+        LONG_VIDEO_CANCEL.discard(run_id)
+
+
+def start_long_video(cfg, req):
+    if is_generation_busy():
+        raise BusyError("目前已有生成任务正在运行，为防止显存溢出，请等待当前任务完成后再试")
+    long_mode = (req.get("long_mode") or "auto_extend").strip()
+    if long_mode not in ("auto_extend", "multi_shot"):
+        raise ValueError("未知的长视频模式")
+
+    if long_mode == "auto_extend":
+        prompt = (req.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("请先输入长视频描述")
+        total_sec = float(req.get("total_seconds") or 20)
+        step_sec = float(req.get("step_seconds") or 5)
+        ab_default = cfg.get("long_video", {}).get("anti_burn_strength", 0.5)
+        ab_strength = float(req.get("anti_burn_strength") if req.get("anti_burn_strength") not in (None, "") else ab_default)
+        seg_specs = _build_auto_extend_segments(total_sec, step_sec, prompt, ab_strength)
+    else:
+        raw_shots = req.get("shots") or []
+        if not isinstance(raw_shots, list) or not raw_shots:
+            raise ValueError("多短镜头模式至少需要一个镜头")
+        seg_specs = []
+        for i, s in enumerate(raw_shots[:12], 1):
+            p = (s.get("prompt") if isinstance(s, dict) else str(s)).strip()
+            if not p:
+                continue
+            dur = float(s.get("seconds", 5)) if isinstance(s, dict) else 5.0
+            dur = max(4.0, min(15.0, dur))
+            _, aligned_sec = align_h3_seconds(dur)
+            seg_specs.append({
+                "index": i,
+                "prompt": p,
+                "seconds": aligned_sec,
+                "extend": False,
+                "anti_burn_strength": 0.0,
+            })
+        if not seg_specs:
+            raise ValueError("请至少填写一个有效的镜头提示词")
+
+    run_id = uuid.uuid4().hex[:10]
+    run = {
+        "id": run_id,
+        "created": time.time(),
+        "status": "running",
+        "long_mode": long_mode,
+        "total_segments": len(seg_specs),
+        "completed_segments": 0,
+        "current_segment": 0,
+        "segment_files": [],
+        "final_video": None,
+        "error": None,
+    }
+    with LONG_VIDEO_LOCK:
+        runs = load_json(LONG_VIDEOS_PATH, [])
+        runs.insert(0, run)
+        save_json(LONG_VIDEOS_PATH, runs[:20])
+    threading.Thread(target=_long_video_worker, args=(cfg, run_id, req, seg_specs), daemon=True).start()
+    return {"ok": True, "run": run, "segments": seg_specs}
+
+
+def cancel_long_video(run_id):
+    if not run_id:
+        raise ValueError("缺少 run id")
+    LONG_VIDEO_CANCEL.add(run_id)
+    r = _lv_update(run_id, cancel_requested=True)
+    if r is None:
+        raise ValueError("找不到长视频任务")
+    return {"ok": True, "run": r}
+
+
+def split_long_video_shots(cfg, body):
+    text = (body.get("prompt") or "").strip()
+    if not text:
+        raise ValueError("请先输入需要拆分的长视频描述")
+    total = max(16, min(60, int(body.get("total_seconds") or 20)))
+    n = max(2, min(8, -(-total // 10)))
+    if MOCK_MODE:
+        dur = round(max(4.0, min(15.0, total / n)), 1)
+        return {"shots": [{"prompt": f"[镜头 {i}] {text}", "seconds": dur} for i in range(1, n + 1)]}
+    sys_p = (
+        f"请将用户的长视频创意拆分为 {n} 个连续短镜头（总时长约 {total} 秒，每段 4-15 秒）。"
+        '只输出 JSON 数组：[{"prompt": "镜头具体画面与动作", "seconds": 5}]。'
+    )
+    raw = agent_chat(cfg, sys_p, [("text", text)])
+    m = re.search(r"\[.*\]", raw, flags=re.S)
+    if not m:
+        raise RuntimeError("模型未能拆分出合法的分镜列表")
+    arr = json.loads(m.group(0))
+    shots = []
+    for item in arr:
+        if isinstance(item, dict) and str(item.get("prompt", "")).strip():
+            shots.append({"prompt": str(item["prompt"]).strip(), "seconds": max(4, min(15, float(item.get("seconds", 5))))})
+    return {"shots": shots}
+
+
 def finish_extend(cfg, job):
     """Join the conformed source and the new clip into one longer video."""
     src = asset(job["extend"]["source_id"])
@@ -2795,6 +3086,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(load_json(ANIMA_BATCH_PATH, [])[:10])
             if url.path == "/api/agent/runs":
                 return self.send_json(agent_runs())
+            if url.path == "/api/long_video/runs":
+                return self.send_json(load_json(LONG_VIDEOS_PATH, [])[:10])
             if url.path == "/api/config":
                 wf = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
                 loras = [{"id": k, "name": v["inputs"]["lora_name"], "strength": v["inputs"]["strength_model"]}
@@ -2898,6 +3191,15 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/agent/stop":
                 AGENT_CANCEL.add(self.body_json()["id"])
                 return self.send_json({"ok": True})
+            if url.path == "/api/long_video/start":
+                require_full_mode(cfg)
+                return self.send_json(start_long_video(cfg, self.body_json()))
+            if url.path == "/api/long_video/split":
+                require_full_mode(cfg)
+                return self.send_json(split_long_video_shots(cfg, self.body_json()))
+            if url.path == "/api/long_video/cancel":
+                require_full_mode(cfg)
+                return self.send_json(cancel_long_video(self.body_json().get("id")))
             if url.path == "/api/jobs/delete":
                 job_id = self.body_json()["id"]
                 with lock:

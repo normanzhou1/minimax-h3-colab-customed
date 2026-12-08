@@ -169,12 +169,17 @@ DEFAULT_CONFIG = {
         "spec_edit": str(ROOT / "guides" / "qwen_image_2.1_edit_spec.txt"),
     },
     "t4_compat": False,
+    "gpu_tier": os.environ.get("H3_GPU_TIER", "t4" if T4_COMPAT_MODE else "l4"),
+    "h3_unet": os.environ.get("H3_UNET_NAME", "Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors"),
+    "h3_video_vae": os.environ.get("H3_VIDEO_VAE_NAME", "minimax_h3_video_vae_int8_convrot.safetensors"),
+    "h3_use_ck_attention": os.environ.get("H3_USE_CK_ATTN", "0").strip().lower() in ("1", "true", "yes", "on"),
 }
 # long side of a generated picture, per size button
 IMAGE_SIZES = {"1K": 1024, "1.3K": 1344, "1.6K": 1664, "2K": 2048, "2.7K": 2720}  # P-H3 is best at 2K+
 
 # Node ids in WF.json that the server rewires
 N_COND, N_SAMPLER, N_SCHED, N_SHIFT, N_BRIDGE = "265", "397", "261", "333", "402"
+N_UNET, N_ATTN = "192", "331"
 N_VAE, N_AVAE, N_CLIP, N_LEN, N_SECONDS = "36", "37", "38", "250", "259"
 N_DECODE, N_ADECODE = "253", "254"
 PREVIEW_ONLY = ("401", "329", "364", "51", "252")  # ChunkFeedForward + preview override + VHS + sample inputs
@@ -1205,6 +1210,15 @@ def round32(x):
 
 def dims(aspect, resolution, auto_size=None):
     """aspect "auto" follows auto_size (first frame / extension source) and falls back to 16:9."""
+    if str(resolution).lower() == "1344x768":
+        if aspect == "auto" and auto_size:
+            a, b = auto_size
+        else:
+            a, b = ASPECTS.get(aspect, (16, 9))
+        target_px = 1344 * 768
+        w = (target_px * (a / b)) ** 0.5
+        h = w * (b / a)
+        return round32(w), round32(h)
     short = int(resolution.rstrip("pP"))
     if aspect == "auto" and auto_size:
         a, b = auto_size
@@ -1261,6 +1275,15 @@ def bypass(wf, node_id, port="model"):
 
 def build_generate(cfg, final_text, chosen, task, req, size, src_job=None):
     wf = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+    if N_UNET in wf and cfg.get("h3_unet"):
+        wf[N_UNET]["inputs"]["unet_name"] = cfg["h3_unet"]
+    if N_VAE in wf and cfg.get("h3_video_vae"):
+        wf[N_VAE]["inputs"]["vae_name"] = cfg["h3_video_vae"]
+    if N_ATTN in wf:
+        if cfg.get("h3_use_ck_attention"):
+            wf[N_ATTN]["inputs"]["attention"] = "comfy kitchen attention"
+        else:
+            bypass(wf, N_ATTN)
     # preview-only nodes are not needed behind a web frontend
     for node_id in ("329", "401"):
         if node_id in wf:
@@ -1436,11 +1459,22 @@ def ensure_model_vram(cfg, target_model):
             MOCK_VRAM["used_gb"] = usage_map.get(target_model, idle_gb)
 
 
+def _tier_precision_label(cfg, tier):
+    if tier == "t4" or is_t4_compat(cfg):
+        return "仅 Anima"
+    if cfg.get("h3_use_ck_attention") or "bf16" in str(cfg.get("h3_unet", "")).lower():
+        return "BF16+CK"
+    if "fp16" in str(cfg.get("h3_video_vae", "")).lower():
+        return "INT8+FP16"
+    return "INT8"
+
+
 def get_vram_stats(cfg):
     qcount = active_job_count()
     busy = GEN_LOCK.locked() or (qcount > 0)
     t4 = is_t4_compat(cfg)
     tier = "t4" if t4 else cfg.get("gpu_tier", "l4")
+    prec = _tier_precision_label(cfg, tier)
     if MOCK_MODE:
         total = 15.0 if t4 else round(float(MOCK_VRAM["total_gb"]), 2)
         used = round(float(MOCK_VRAM["used_gb"]), 2)
@@ -1456,6 +1490,7 @@ def get_vram_stats(cfg):
             "busy": busy,
             "queue_count": qcount,
             "gpu_tier": tier,
+            "precision": prec,
             "t4_compat": t4,
             "mock": True,
         }
@@ -1464,7 +1499,7 @@ def get_vram_stats(cfg):
     if not devices:
         return {"gpu": "Unknown GPU", "used_gb": 0.0, "total_gb": 0.0, "percent": 0.0,
                 "active_model": ACTIVE_MODEL, "busy": busy, "queue_count": qcount,
-                "gpu_tier": tier, "t4_compat": t4, "mock": False}
+                "gpu_tier": tier, "precision": prec, "t4_compat": t4, "mock": False}
     dev = devices[0]
     total_b = float(dev.get("vram_total") or 0)
     free_b = float(dev.get("vram_free") or 0)
@@ -1482,6 +1517,7 @@ def get_vram_stats(cfg):
         "busy": busy,
         "queue_count": qcount,
         "gpu_tier": tier,
+        "precision": prec,
         "t4_compat": t4,
         "mock": False,
     }
@@ -2764,9 +2800,11 @@ class Handler(BaseHTTPRequestHandler):
                 loras = [{"id": k, "name": v["inputs"]["lora_name"], "strength": v["inputs"]["strength_model"]}
                          for k, v in wf.items() if v["class_type"] == "LoraLoaderModelOnly"]
                 stats = load_json(STATS_PATH, DEFAULT_STATS)
+                tier = "t4" if is_t4_compat(cfg) else cfg.get("gpu_tier", "l4")
                 return self.send_json({"config": public_config(cfg), "skills": load_skills(cfg), "aspects": list(ASPECTS), "image_sizes": list(IMAGE_SIZES),
                                        "lora_nodes": loras, "rewrite_seconds": stats["rewrite"], "mock": MOCK_MODE, "t4_compat": is_t4_compat(cfg),
-                                       "gpu_tier": "t4" if is_t4_compat(cfg) else cfg.get("gpu_tier", "l4"),
+                                       "gpu_tier": tier,
+                                       "precision": _tier_precision_label(cfg, tier),
                                        "queue_count": active_job_count()})
             if url.path == "/api/models":
                 if MOCK_MODE:

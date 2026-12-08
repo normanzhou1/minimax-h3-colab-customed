@@ -755,7 +755,18 @@ function applyT4Compat() {
   const t4 = !!state.config?.t4_compat;
   $("#t4Badge").hidden = !t4;
   const tierEl = $("#gpuTierBadge");
-  if (tierEl) tierEl.textContent = (state.config?.gpu_tier || (t4 ? "t4" : "l4")).toUpperCase();
+  if (tierEl) {
+    const tier = (state.config?.gpu_tier || (t4 ? "t4" : "l4")).toUpperCase();
+    const prec = state.config?.precision ? ` · ${state.config.precision}` : "";
+    tierEl.textContent = tier + prec;
+  }
+  if (!state._tierApplied && (state.config?.gpu_tier === "a100_40g" || state.config?.gpu_tier === "a100_80g")) {
+    state._tierApplied = true;
+    state.resolution = "1344x768";
+    $("#fastMode").checked = false;
+    $("#fastHint").textContent = "12 步";
+    syncSegs();
+  }
   for (const name of ["video", "agent"]) {
     const btn = document.querySelector(`#topTabs [data-top="${name}"]`);
     if (btn) {
@@ -946,7 +957,7 @@ async function loadVram() {
     const qb = $("#queueBadge");
     if (qb && v.queue_count != null) qb.textContent = `队列 ${v.queue_count}`;
     const tierEl = $("#gpuTierBadge");
-    if (tierEl && v.gpu_tier) tierEl.textContent = String(v.gpu_tier).toUpperCase();
+    if (tierEl && v.gpu_tier) tierEl.textContent = String(v.gpu_tier).toUpperCase() + (v.precision ? ` · ${v.precision}` : "");
   } catch (e) {
     $("#vramText").textContent = "-- / -- GB";
   }

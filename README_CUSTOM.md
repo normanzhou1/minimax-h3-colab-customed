@@ -45,6 +45,14 @@
    - 完整模式自动下载 `adf99/H3_Ref2V_Anime_Slider_v1`（`H3_Ref2V_Anime_Slider_v1.safetensors`）至 `ComfyUI/models/loras/`，并在 `toybox/WF.json` 节点 `405` 以动态 `LoraLoaderModelOnly` 挂载（不合并进量化底模）。
    - `DEFAULT_CONFIG["loras"]["style_anime"]` 与 `drama` / `action` 组完全解耦；在 `H3 视频生成` 与 `短片 Agent` 的 `高级参数` 中均可独立开关并调节 `-5.0 ~ +5.0` 强度（默认 `1.0`，关闭或 `0` 时自动绕过）。
 
+10. **A100 显存四档分级探测与高配模型自动切换 (`scripts/gpu_tier.py`)**
+    - `H3_Toybox.ipynb` 第 ① 格新增 `H3_GPU_TIER`（`auto / t4 / l4 / a100_40g / a100_80g`），按显存与磁盘空间自动分档：
+      - `t4`：仅启用 Anima；
+      - `l4`：`int8_convrot` DiT + `int8` Video VAE；
+      - `a100_40g`：`int8_convrot` DiT + `fp16` Video VAE，默认 `1344×768` / `normal [12, 6]` 步；
+      - `a100_80g`（且可用磁盘 `>= 100 GiB`）：升级加载 `pruned_bf16` 主模型 + `fp16` Video VAE 并启用 `comfy kitchen attention`；磁盘不足 `100 GiB` 自动降级为 `a100_40g` 并告警。
+    - 严禁在 A100 分支选用 `fp8_scaled`；`server.py` 动态注入 `WF.json` 节点 `192` 与 `36` 并在顶部状态栏显示当前档位与精度。
+
 ---
 
 ## Colab 启动步骤

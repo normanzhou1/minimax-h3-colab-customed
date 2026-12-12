@@ -14,8 +14,8 @@ QWEN_REWRITER_PATH = "text_encoders/minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.s
 QWEN_REWRITER_FILE = "minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors"
 
 GEMMA4_PE_REPO = "Wuli-art/Gemma4-for-MiniMax-H3-Prompt-Extend"
-GEMMA4_PE_INT8_PATH = "Gemma-4-12B-it-Abliterated/gemma4_12b_it_Abliterated_h3_pe_int8.safetensors"
-GEMMA4_PE_BF16_PATH = "Gemma-4-12B-it-Abliterated/gemma4_12b_it_Abliterated_h3_pe_bf16.safetensors"
+GEMMA4_PE_INT8_PATH = "gemma4_12b_it_Abliterated_h3_pe_int8.safetensors"
+GEMMA4_PE_BF16_PATH = "gemma4_12b_it_Abliterated_h3_pe_bf16.safetensors"
 GEMMA4_PE_INT8_FILE = "gemma4_12b_it_Abliterated_h3_pe_int8.safetensors"
 GEMMA4_PE_BF16_FILE = "gemma4_12b_it_Abliterated_h3_pe_bf16.safetensors"
 
